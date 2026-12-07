@@ -1,8 +1,6 @@
 package skillshare
 
-import (
-	"regexp"
-)
+import "sort"
 
 // ClassData represents the response from the Skillshare class API
 type ClassData struct {
@@ -70,103 +68,52 @@ func (c *ClassData) GetSessions() []Session {
 
 // Lesson is a simplified representation for downloading
 type Lesson struct {
-	Index         int
-	Title         string
-	Duration      int
-	StreamURL     string // Cloudflare Stream HLS manifest URL
-	ThumbnailURL  string
-	IsCloudflare  bool
-	VideoHashedID string
+	Title     string
+	StreamURL string // link to the stream endpoint that returns the HLS manifest URL
 }
 
-// ToLessons converts class data sessions to simplified Lesson structs
+// ToLessons converts class data sessions to simplified Lesson structs, in
+// the order the lessons appear in the class (see orderSessions).
 func (c *ClassData) ToLessons() []Lesson {
-	sessions := c.GetSessions()
+	sessions := orderSessions(c.GetSessions())
 	lessons := make([]Lesson, 0, len(sessions))
 
 	for _, s := range sessions {
 		lessons = append(lessons, Lesson{
-			Index:         s.Rank,
-			Title:         s.Title,
-			Duration:      s.VideoDurationSeconds,
-			StreamURL:     s.Links.Stream.Href,
-			ThumbnailURL:  s.VideoThumbnailURL,
-			IsCloudflare:  s.IsCloudflareReady,
-			VideoHashedID: s.VideoHashedID,
+			Title:     s.Title,
+			StreamURL: s.Links.Stream.Href,
 		})
 	}
 
 	return lessons
 }
 
-// ClassResources represents downloadable resources for a class
-type ClassResources struct {
-	Embedded struct {
-		Attachments []Attachment `json:"attachments"`
-	} `json:"_embedded"`
-}
-
-// Attachment represents a downloadable file attachment
-type Attachment struct {
-	ID          int    `json:"id"`
-	Title       string `json:"title"`
-	Filename    string `json:"filename"`
-	ContentType string `json:"content_type"`
-	URL         string `json:"url"`
-	Links       struct {
-		Download Link `json:"download"`
-	} `json:"_links"`
-}
-
-// ProjectsResponse represents the response from the projects API
-type ProjectsResponse struct {
-	Collection struct {
-		Projects []Project `json:"projects"`
-	} `json:"collection"`
-}
-
-// Project represents a student project
-type Project struct {
-	ID           int    `json:"id"`
-	Title        string `json:"title"`
-	URL          string `json:"url"`
-	Image        string `json:"image"`
-	CoverFull    string `json:"cover_full"`
-	ProjectBody  string `json:"projectBody"`
-	ProjectCover string `json:"projectCover"`
-	Author       struct {
-		FullName string `json:"fullName"`
-		Username any    `json:"username"` // Can be int or string
-	} `json:"author"`
-}
-
-// GetImageURLs extracts all image URLs from a project's body HTML
-func (p *Project) GetImageURLs() []string {
-	var urls []string
-
-	// Add cover images if present
-	if p.Image != "" && p.Image != "https://static.skillshare.com/assets/images/projects/project-cover-image.webp" {
-		urls = append(urls, p.Image)
+// orderSessions returns the sessions in class order. It sorts by Rank when
+// every session has a different rank, otherwise by Index when every session
+// has a different index. If neither field can be trusted (missing or
+// repeated values), it keeps the order the API returned.
+func orderSessions(in []Session) []Session {
+	sessions := append([]Session(nil), in...)
+	switch {
+	case allDistinct(sessions, func(s Session) int { return s.Rank }):
+		sort.SliceStable(sessions, func(i, j int) bool { return sessions[i].Rank < sessions[j].Rank })
+	case allDistinct(sessions, func(s Session) int { return s.Index }):
+		sort.SliceStable(sessions, func(i, j int) bool { return sessions[i].Index < sessions[j].Index })
 	}
-	if p.CoverFull != "" && p.CoverFull != p.Image {
-		urls = append(urls, p.CoverFull)
-	}
+	return sessions
+}
 
-	// Extract images from projectBody HTML
-	// Look for src attributes in img tags
-	if p.ProjectBody != "" {
-		// Simple regex to find image URLs in the HTML
-		imgPattern := `src="(https://static\.skillshare\.com/uploads/project/[^"]+)"`
-		re := regexp.MustCompile(imgPattern)
-		matches := re.FindAllStringSubmatch(p.ProjectBody, -1)
-		for _, match := range matches {
-			if len(match) > 1 {
-				urls = append(urls, match[1])
-			}
+// allDistinct reports whether key gives a different value for every session.
+func allDistinct(sessions []Session, key func(Session) int) bool {
+	seen := make(map[int]bool, len(sessions))
+	for _, s := range sessions {
+		k := key(s)
+		if seen[k] {
+			return false
 		}
+		seen[k] = true
 	}
-
-	return urls
+	return true
 }
 
 // ProjectGuideResponse represents the JSON response from the class projects page

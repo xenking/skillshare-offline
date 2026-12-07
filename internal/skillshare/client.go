@@ -3,12 +3,15 @@ package skillshare
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"regexp"
 	"strconv"
 	"strings"
+	"time"
 )
 
 // Client handles communication with the Skillshare API
@@ -17,12 +20,51 @@ type Client struct {
 	cookies    string
 }
 
+// ClientOption configures a Client.
+type ClientOption func(*Client)
+
+// WithTransport makes the client send requests through rt. Tests use it to
+// reach a local server. Timeouts and the cookie-safe redirect rule still
+// apply.
+func WithTransport(rt http.RoundTripper) ClientOption {
+	return func(c *Client) { c.httpClient.Transport = rt }
+}
+
 // NewClient creates a new Skillshare API client
-func NewClient(cookies string) *Client {
-	return &Client{
-		httpClient: &http.Client{},
+func NewClient(cookies string, opts ...ClientOption) *Client {
+	c := &Client{
+		// API responses are small JSON documents, so a total timeout is safe.
+		httpClient: &http.Client{Timeout: 60 * time.Second, CheckRedirect: CheckRedirect},
 		cookies:    cookies,
 	}
+	for _, opt := range opts {
+		opt(c)
+	}
+	return c
+}
+
+// classURLRe matches a class URL and captures its numeric ID.
+var classURLRe = regexp.MustCompile(`skillshare\.com/(?:en/)?classes/[^/]+/(\d+)`)
+
+const (
+	// apiUserAgent is sent to the Skillshare API.
+	apiUserAgent = "Skillshare/5.3.0; Android 9.0.1"
+	// webUserAgent is sent to the Skillshare website.
+	webUserAgent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+)
+
+// get sends a GET request with the given Accept, User-Agent and Referer
+// headers. Session cookies are added only for https Skillshare URLs.
+func (c *Client) get(ctx context.Context, url, accept, userAgent, referer string) (*http.Response, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Accept", accept)
+	req.Header.Set("User-Agent", userAgent)
+	req.Header.Set("Referer", referer)
+	SetCookieIfSafe(req, c.cookies)
+	return c.httpClient.Do(req)
 }
 
 // ParseCourseURL extracts the class ID from a Skillshare course URL
@@ -30,8 +72,7 @@ func ParseCourseURL(url string) (int, error) {
 	// Match URLs like:
 	// https://www.skillshare.com/en/classes/class-name/1234567
 	// https://www.skillshare.com/classes/class-name/1234567
-	re := regexp.MustCompile(`skillshare\.com/(?:en/)?classes/[^/]+/(\d+)`)
-	matches := re.FindStringSubmatch(url)
+	matches := classURLRe.FindStringSubmatch(url)
 	if len(matches) < 2 {
 		return 0, fmt.Errorf("could not extract class ID from URL: %s", url)
 	}
@@ -48,20 +89,7 @@ func ParseCourseURL(url string) (int, error) {
 func (c *Client) FetchClassData(ctx context.Context, classID int) (*ClassData, error) {
 	url := fmt.Sprintf("https://api.skillshare.com/classes/%d", classID)
 
-	req, err := http.NewRequestWithContext(ctx, "GET", url, nil)
-	if err != nil {
-		return nil, err
-	}
-
-	req.Header = http.Header{
-		"Accept":     {"application/vnd.skillshare.class+json;,version=0.8"},
-		"User-Agent": {"Skillshare/5.3.0; Android 9.0.1"},
-		"Host":       {"api.skillshare.com"},
-		"Referer":    {"https://www.skillshare.com/"},
-		"Cookie":     {c.cookies},
-	}
-
-	resp, err := c.httpClient.Do(req)
+	resp, err := c.get(ctx, url, "application/vnd.skillshare.class+json;,version=0.8", apiUserAgent, "https://www.skillshare.com/")
 	if err != nil {
 		return nil, err
 	}
@@ -92,94 +120,6 @@ func (c *Client) FetchClassData(ctx context.Context, classID int) (*ClassData, e
 	return &classData, nil
 }
 
-// FetchClassResources retrieves downloadable resources/attachments for a class
-func (c *Client) FetchClassResources(ctx context.Context, classID int) (*ClassResources, error) {
-	url := fmt.Sprintf("https://api.skillshare.com/classes/%d/attachments", classID)
-
-	req, err := http.NewRequestWithContext(ctx, "GET", url, nil)
-	if err != nil {
-		return nil, err
-	}
-
-	req.Header = http.Header{
-		"Accept":     {"application/json"},
-		"User-Agent": {"Skillshare/5.3.0; Android 9.0.1"},
-		"Host":       {"api.skillshare.com"},
-		"Referer":    {"https://www.skillshare.com/"},
-		"Cookie":     {c.cookies},
-	}
-
-	resp, err := c.httpClient.Do(req)
-	if err != nil {
-		return nil, err
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("failed to fetch resources: status %d", resp.StatusCode)
-	}
-
-	body, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return nil, err
-	}
-
-	var resources ClassResources
-	if err := json.Unmarshal(body, &resources); err != nil {
-		return nil, fmt.Errorf("failed to parse resources response: %w", err)
-	}
-
-	return &resources, nil
-}
-
-// FetchProjects retrieves student projects for a class
-func (c *Client) FetchProjects(ctx context.Context, classSlug string, classSKU int) (*ProjectsResponse, error) {
-	url := fmt.Sprintf("https://www.skillshare.com/en/classes/%s/%d/projects?format=json", classSlug, classSKU)
-
-	req, err := http.NewRequestWithContext(ctx, "GET", url, nil)
-	if err != nil {
-		return nil, err
-	}
-
-	req.Header = http.Header{
-		"Accept":           {"application/json, text/javascript, */*; q=0.01"},
-		"User-Agent":       {"Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36"},
-		"Referer":          {fmt.Sprintf("https://www.skillshare.com/en/classes/%s/%d/projects", classSlug, classSKU)},
-		"Cookie":           {c.cookies},
-		"X-Requested-With": {"XMLHttpRequest"},
-	}
-
-	resp, err := c.httpClient.Do(req)
-	if err != nil {
-		return nil, err
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("failed to fetch projects: status %d", resp.StatusCode)
-	}
-
-	body, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return nil, err
-	}
-
-	var projects ProjectsResponse
-	if err := json.Unmarshal(body, &projects); err != nil {
-		return nil, fmt.Errorf("failed to parse projects response: %w", err)
-	}
-
-	return &projects, nil
-}
-
-// ExtractCloudflareUID extracts the Cloudflare Stream video UID from the stream link
-func ExtractCloudflareUID(streamHref string) string {
-	// Stream href looks like: https://api.skillshare.com/sessions/{id}/stream
-	// We need to call this endpoint to get the actual Cloudflare stream URL
-	// For now, we'll extract from the video_hashed_id which contains the CF UID
-	return streamHref
-}
-
 // GetVideoStreamURL fetches the actual video stream URL from the session stream endpoint
 func (c *Client) GetVideoStreamURL(ctx context.Context, streamHref string) (string, error) {
 	if streamHref == "" {
@@ -191,20 +131,7 @@ func (c *Client) GetVideoStreamURL(ctx context.Context, streamHref string) (stri
 		streamHref = "https://api.skillshare.com" + streamHref
 	}
 
-	req, err := http.NewRequestWithContext(ctx, "GET", streamHref, nil)
-	if err != nil {
-		return "", err
-	}
-
-	req.Header = http.Header{
-		"Accept":     {"application/json"},
-		"User-Agent": {"Skillshare/5.3.0; Android 9.0.1"},
-		"Host":       {"api.skillshare.com"},
-		"Referer":    {"https://www.skillshare.com/"},
-		"Cookie":     {c.cookies},
-	}
-
-	resp, err := c.httpClient.Do(req)
+	resp, err := c.get(ctx, streamHref, "application/json", apiUserAgent, "https://www.skillshare.com/")
 	if err != nil {
 		return "", err
 	}
@@ -219,8 +146,33 @@ func (c *Client) GetVideoStreamURL(ctx context.Context, streamHref string) (stri
 		return "", err
 	}
 
-	// The stream endpoint returns a JSON with the video URL
-	// Try multiple possible response formats
+	streamURL, err := extractStreamURL(body)
+	if err != nil {
+		// Don't print the response itself: it can contain account details or
+		// signed links.
+		return "", fmt.Errorf("%w (%d bytes, content type %q)", err, len(body), resp.Header.Get("Content-Type"))
+	}
+	return streamURL, nil
+}
+
+var (
+	// cloudflareManifestRe matches a Cloudflare Stream HLS manifest URL and
+	// captures the video UID.
+	cloudflareManifestRe = regexp.MustCompile(`https://(?:customer-[a-z0-9]+\.cloudflarestream\.com|videodelivery\.net)/([a-f0-9]{32})/manifest/video\.m3u8[^"'\s<>\\]*`)
+	// hlsManifestRe matches any https HLS manifest URL.
+	hlsManifestRe = regexp.MustCompile(`https://[^"'\s<>\\]+\.m3u8[^"'\s<>\\]*`)
+)
+
+// errNoStreamURL is returned when a stream response has no usable video link.
+var errNoStreamURL = errors.New("could not find video URL in stream response")
+
+// extractStreamURL finds the HLS manifest URL in a stream endpoint response.
+//
+// It looks, in order, at known JSON fields, then for Cloudflare Stream
+// manifest links, then for any HLS manifest link. It never guesses: if the
+// response mentions more than one different video, it returns an error
+// rather than risk downloading the wrong lesson.
+func extractStreamURL(body []byte) (string, error) {
 	var streamResp struct {
 		URL      string `json:"url"`
 		VideoURL string `json:"video_url"`
@@ -229,86 +181,143 @@ func (c *Client) GetVideoStreamURL(ctx context.Context, streamHref string) (stri
 		Source   string `json:"source"`
 	}
 	if err := json.Unmarshal(body, &streamResp); err == nil {
-		// Check all possible URL fields
-		for _, url := range []string{streamResp.URL, streamResp.VideoURL, streamResp.HLS, streamResp.Stream, streamResp.Source} {
-			if url != "" {
-				return url, nil
+		for _, u := range []string{streamResp.URL, streamResp.VideoURL, streamResp.HLS, streamResp.Stream, streamResp.Source} {
+			if isManifestURL(u) {
+				return u, nil
 			}
 		}
 	}
 
-	// Try to find a cloudflare stream URL in the response
-	bodyStr := string(body)
+	// Links inside JSON strings are often escaped (https:\/\/...).
+	text := strings.NewReplacer(`\/`, `/`, `\u0026`, `&`).Replace(string(body))
 
-	// Look for cloudflarestream.com or videodelivery.net URLs
-	cfRe := regexp.MustCompile(`https?://(?:customer-[^"'\s]+\.cloudflarestream\.com|videodelivery\.net)/([a-f0-9]{32})/manifest/video\.m3u8[^"'\s]*`)
-	matches := cfRe.FindStringSubmatch(bodyStr)
-	if len(matches) >= 1 {
-		return matches[0], nil
+	// Cloudflare Stream manifests: all links must be for the same video.
+	if matches := cloudflareManifestRe.FindAllStringSubmatch(text, -1); len(matches) > 0 {
+		uid := matches[0][1]
+		for _, m := range matches[1:] {
+			if m[1] != uid {
+				return "", fmt.Errorf("stream response mentions more than one video (%s, %s); not guessing which to download", uid, m[1])
+			}
+		}
+		return matches[0][0], nil
 	}
 
-	// Look for any HLS manifest URL
-	hlsRe := regexp.MustCompile(`https?://[^"'\s]+\.m3u8[^"'\s]*`)
-	hlsMatches := hlsRe.FindString(bodyStr)
-	if hlsMatches != "" {
-		return hlsMatches, nil
+	// Any other HLS manifest, only if there is exactly one.
+	if found := uniqueStrings(hlsManifestRe.FindAllString(text, -1)); len(found) == 1 {
+		return found[0], nil
+	} else if len(found) > 1 {
+		return "", fmt.Errorf("stream response has %d different video links; not guessing which to download", len(found))
 	}
 
-	// Also try to find just the video UID and construct URL
-	uidRe := regexp.MustCompile(`[a-f0-9]{32}`)
-	uidMatches := uidRe.FindString(bodyStr)
-	if uidMatches != "" {
-		return fmt.Sprintf("https://videodelivery.net/%s/manifest/video.m3u8", uidMatches), nil
-	}
-
-	return "", fmt.Errorf("could not find video URL in response: %s", bodyStr[:min(len(bodyStr), 500)])
+	return "", errNoStreamURL
 }
 
-// ParseCookiesFromFile reads cookies from a cookies file
+// isManifestURL reports whether s is an https link to an HLS manifest.
+func isManifestURL(s string) bool {
+	u, err := url.Parse(s)
+	return err == nil && u.Scheme == "https" && u.Host != "" && strings.HasSuffix(u.Path, ".m3u8")
+}
+
+func uniqueStrings(in []string) []string {
+	seen := map[string]bool{}
+	var out []string
+	for _, s := range in {
+		if !seen[s] {
+			seen[s] = true
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+// ParseCookiesFromFile reads cookies from a cookies file and returns a Cookie
+// header value.
 // Supports:
-// - Raw cookie format: name=value; name2=value2 (possibly with expiry and other attributes)
-// - Netscape format: domain\tflag\tpath\tsecure\texpiration\tname\tvalue
+//   - Netscape format (cookies.txt): domain\tflag\tpath\tsecure\texpiration\tname\tvalue,
+//     usually preceded by "# Netscape HTTP Cookie File" comment lines. Only
+//     cookies for skillshare.com are kept.
+//   - Raw cookie format: name=value; name2=value2 (possibly with attributes)
 func ParseCookiesFromFile(content string) string {
 	content = strings.TrimSpace(content)
 	if content == "" {
 		return ""
 	}
 
-	// Check if it looks like Netscape format (tab-separated)
 	lines := strings.Split(content, "\n")
-	if len(lines) > 0 {
-		firstLine := strings.TrimSpace(lines[0])
-
-		// If the first non-comment line has tabs, treat as Netscape format
-		if strings.Contains(firstLine, "\t") && !strings.HasPrefix(firstLine, "#") {
-			return parseNetscapeCookies(lines)
-		}
+	if isNetscapeFormat(lines) {
+		return parseNetscapeCookies(lines)
 	}
 
-	// Otherwise treat as raw cookie format
 	return parseRawCookies(content)
 }
 
-// parseNetscapeCookies parses Netscape cookie format
+// httpOnlyPrefix marks HttpOnly cookies in Netscape cookie files. Lines with
+// it are cookies, not comments.
+const httpOnlyPrefix = "#HttpOnly_"
+
+// isNetscapeFormat reports whether the file looks like a Netscape cookies.txt:
+// it has the standard header, or any cookie line with tab-separated fields.
+func isNetscapeFormat(lines []string) bool {
+	for _, line := range lines {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		if strings.HasPrefix(line, "# Netscape HTTP Cookie File") || strings.HasPrefix(line, "# HTTP Cookie File") {
+			return true
+		}
+		if strings.HasPrefix(line, "#") && !strings.HasPrefix(line, httpOnlyPrefix) {
+			continue
+		}
+		if strings.Count(line, "\t") >= 6 {
+			return true
+		}
+	}
+	return false
+}
+
+// parseNetscapeCookies parses Netscape cookie format, keeping only cookies
+// whose domain is skillshare.com or one of its subdomains.
 func parseNetscapeCookies(lines []string) string {
 	var cookies []string
 
 	for _, line := range lines {
-		line = strings.TrimSpace(line)
-		if line == "" || strings.HasPrefix(line, "#") {
+		line = strings.TrimRight(line, "\r\n")
+		if strings.TrimSpace(line) == "" {
+			continue
+		}
+
+		if strings.HasPrefix(line, httpOnlyPrefix) {
+			line = strings.TrimPrefix(line, httpOnlyPrefix)
+		} else if strings.HasPrefix(line, "#") {
 			continue
 		}
 
 		// Netscape cookie format: domain, flag, path, secure, expiration, name, value
 		fields := strings.Split(line, "\t")
-		if len(fields) >= 7 {
-			name := fields[5]
-			value := fields[6]
-			cookies = append(cookies, fmt.Sprintf("%s=%s", name, value))
+		if len(fields) < 7 {
+			continue
 		}
+
+		if !isSkillshareDomain(fields[0]) {
+			continue
+		}
+
+		name := strings.TrimSpace(fields[5])
+		value := strings.TrimSpace(fields[6])
+		if name == "" {
+			continue
+		}
+		cookies = append(cookies, fmt.Sprintf("%s=%s", name, value))
 	}
 
 	return strings.Join(cookies, "; ")
+}
+
+// isSkillshareDomain reports whether a cookie domain belongs to skillshare.com.
+func isSkillshareDomain(domain string) bool {
+	domain = strings.ToLower(strings.TrimPrefix(strings.TrimSpace(domain), "."))
+	return domain == "skillshare.com" || strings.HasSuffix(domain, ".skillshare.com")
 }
 
 // parseRawCookies parses raw cookie format (name=value; name2=value2)
@@ -368,19 +377,7 @@ func (c *Client) FetchProjectGuide(ctx context.Context, webURL string) (*Project
 	baseURL := strings.Split(webURL, "?")[0]
 	url := fmt.Sprintf("%s/projects?format=json", baseURL)
 
-	req, err := http.NewRequestWithContext(ctx, "GET", url, nil)
-	if err != nil {
-		return nil, err
-	}
-
-	req.Header = http.Header{
-		"Accept":     {"application/json"},
-		"User-Agent": {"Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"},
-		"Referer":    {baseURL},
-		"Cookie":     {c.cookies},
-	}
-
-	resp, err := c.httpClient.Do(req)
+	resp, err := c.get(ctx, url, "application/json", webUserAgent, baseURL)
 	if err != nil {
 		return nil, err
 	}
