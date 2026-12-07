@@ -16,6 +16,8 @@ github.com/pmezard/go-difflib v1.0.0 h1:4DBwDE0NGyQoBHbLQYPwSUPoCMWR5BEzIk/f1lZb
 github.com/pmezard/go-difflib v1.0.0/go.mod h1:iKH77koFhYxTK1pcRnkKkqfTogsbg7gZNVY4sRDYZ/4=
 github.com/sardanioss/http v1.1.0 h1:i+dMfvlD51TCWRyfiXjrdi/R0+FLCloEQB4XsBStmuU=
 github.com/sardanioss/http v1.1.0/go.mod h1:Bn2qBFItWB9mLCxWW+tnwDe0stlrxhXaVZKtrLn4dc0=
+github.com/sardanioss/http v1.2.0 h1:Zq3uxnYDLeugTvaYaCzR3Tp1qDERbA2pHgkkFWRuETs=
+github.com/sardanioss/http v1.2.0/go.mod h1:Bn2qBFItWB9mLCxWW+tnwDe0stlrxhXaVZKtrLn4dc0=
 github.com/sardanioss/httpcloak v1.5.9 h1:Eb67UJ9DzHC0hK9IM2yClFOEzUoROwCoA6BklNQetc0=
 github.com/sardanioss/httpcloak v1.5.9/go.mod h1:hgHnLjwWuUnwISbb0lZ1E/O1vW0XzG84UNn504S0RFA=
 github.com/sardanioss/net v1.2.0 h1:ijA/1EPiLaxE6iKt5EquQDW5/5q2msbI5yOQOvocVhU=
