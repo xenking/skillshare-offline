@@ -12,7 +12,6 @@ import (
 	"regexp"
 	"strings"
 	"sync"
-	"sync/atomic"
 
 	"github.com/grafov/m3u8"
 	"github.com/sardanioss/httpcloak"
@@ -201,64 +200,75 @@ func (d *Downloader) downloadSegments(ctx context.Context, manifestURL, baseURL,
 
 	mediaPlaylist := playlist.(*m3u8.MediaPlaylist)
 
-	segmentCount := 0
-	for _, seg := range mediaPlaylist.Segments {
-		if seg != nil {
-			segmentCount++
-		}
-	}
-
 	typeStr := "video"
 	if isAudio {
 		typeStr = "audio"
 	}
 
-	var downloaded int32
-	var localPaths []string
-	var mu sync.Mutex
-	var wg sync.WaitGroup
-	sem := make(chan struct{}, d.concurrency)
-	errChan := make(chan error, 1)
-
+	var initPath string
 	// Handle init segment if present
 	if mediaPlaylist.Map != nil {
 		initURL := resolveSegmentURL(baseURL, mediaPlaylist.Map.URI)
-		initPath := filepath.Join(outputDir, fmt.Sprintf("%s_init.mp4", typeStr))
+		initPath = filepath.Join(outputDir, fmt.Sprintf("%s_init.mp4", typeStr))
 		if err := d.downloadFile(ctx, initURL, initPath); err != nil {
 			return nil, fmt.Errorf("failed to download init segment: %w", err)
 		}
-		localPaths = append(localPaths, initPath)
 	}
 
-	// Download all segments
-	for i, segment := range mediaPlaylist.Segments {
-		if segment == nil {
-			continue
+	segmentPaths, err := downloadInOrder(len(mediaPlaylist.Segments), d.concurrency, func(idx int) (string, error) {
+		seg := mediaPlaylist.Segments[idx]
+		if seg == nil {
+			return "", nil
 		}
+		segURL := resolveSegmentURL(baseURL, seg.URI)
+		localPath := filepath.Join(outputDir, fmt.Sprintf("%s_seg_%05d.ts", typeStr, idx))
+		if err := d.downloadFile(ctx, segURL, localPath); err != nil {
+			return "", err
+		}
+		return localPath, nil
+	})
+	if err != nil {
+		return nil, err
+	}
 
+	if initPath != "" {
+		segmentPaths = append([]string{initPath}, segmentPaths...)
+	}
+	return segmentPaths, nil
+}
+
+// downloadInOrder runs fetch for indexes 0..n-1 with at most concurrency
+// running at once, and returns the non-empty paths in index order, no matter
+// which fetch finishes first. It returns the first error encountered.
+func downloadInOrder(n, concurrency int, fetch func(idx int) (string, error)) ([]string, error) {
+	if concurrency < 1 {
+		concurrency = 1
+	}
+
+	// Each index gets a fixed slot so the result keeps playlist order.
+	slots := make([]string, n)
+	var wg sync.WaitGroup
+	sem := make(chan struct{}, concurrency)
+	errChan := make(chan error, 1)
+
+	for i := 0; i < n; i++ {
 		wg.Add(1)
 		sem <- struct{}{}
 
-		go func(idx int, seg *m3u8.MediaSegment) {
+		go func(idx int) {
 			defer wg.Done()
 			defer func() { <-sem }()
 
-			segURL := resolveSegmentURL(baseURL, seg.URI)
-			localPath := filepath.Join(outputDir, fmt.Sprintf("%s_seg_%05d.ts", typeStr, idx))
-
-			if err := d.downloadFile(ctx, segURL, localPath); err != nil {
+			path, err := fetch(idx)
+			if err != nil {
 				select {
 				case errChan <- err:
 				default:
 				}
 				return
 			}
-
-			mu.Lock()
-			localPaths = append(localPaths, localPath)
-			mu.Unlock()
-			atomic.AddInt32(&downloaded, 1)
-		}(i, segment)
+			slots[idx] = path
+		}(i)
 	}
 
 	wg.Wait()
@@ -268,7 +278,13 @@ func (d *Downloader) downloadSegments(ctx context.Context, manifestURL, baseURL,
 		return nil, err
 	}
 
-	return localPaths, nil
+	paths := make([]string, 0, n)
+	for _, p := range slots {
+		if p != "" {
+			paths = append(paths, p)
+		}
+	}
+	return paths, nil
 }
 
 func (d *Downloader) downloadFile(ctx context.Context, urlStr, path string) error {

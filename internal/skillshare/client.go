@@ -264,51 +264,94 @@ func (c *Client) GetVideoStreamURL(ctx context.Context, streamHref string) (stri
 	return "", fmt.Errorf("could not find video URL in response: %s", bodyStr[:min(len(bodyStr), 500)])
 }
 
-// ParseCookiesFromFile reads cookies from a cookies file
+// ParseCookiesFromFile reads cookies from a cookies file and returns a Cookie
+// header value.
 // Supports:
-// - Raw cookie format: name=value; name2=value2 (possibly with expiry and other attributes)
-// - Netscape format: domain\tflag\tpath\tsecure\texpiration\tname\tvalue
+//   - Netscape format (cookies.txt): domain\tflag\tpath\tsecure\texpiration\tname\tvalue,
+//     usually preceded by "# Netscape HTTP Cookie File" comment lines. Only
+//     cookies for skillshare.com are kept.
+//   - Raw cookie format: name=value; name2=value2 (possibly with attributes)
 func ParseCookiesFromFile(content string) string {
 	content = strings.TrimSpace(content)
 	if content == "" {
 		return ""
 	}
 
-	// Check if it looks like Netscape format (tab-separated)
 	lines := strings.Split(content, "\n")
-	if len(lines) > 0 {
-		firstLine := strings.TrimSpace(lines[0])
-
-		// If the first non-comment line has tabs, treat as Netscape format
-		if strings.Contains(firstLine, "\t") && !strings.HasPrefix(firstLine, "#") {
-			return parseNetscapeCookies(lines)
-		}
+	if isNetscapeFormat(lines) {
+		return parseNetscapeCookies(lines)
 	}
 
-	// Otherwise treat as raw cookie format
 	return parseRawCookies(content)
 }
 
-// parseNetscapeCookies parses Netscape cookie format
+// httpOnlyPrefix marks HttpOnly cookies in Netscape cookie files. Lines with
+// it are cookies, not comments.
+const httpOnlyPrefix = "#HttpOnly_"
+
+// isNetscapeFormat reports whether the file looks like a Netscape cookies.txt:
+// it has the standard header, or any cookie line with tab-separated fields.
+func isNetscapeFormat(lines []string) bool {
+	for _, line := range lines {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		if strings.HasPrefix(line, "# Netscape HTTP Cookie File") || strings.HasPrefix(line, "# HTTP Cookie File") {
+			return true
+		}
+		if strings.HasPrefix(line, "#") && !strings.HasPrefix(line, httpOnlyPrefix) {
+			continue
+		}
+		if strings.Count(line, "\t") >= 6 {
+			return true
+		}
+	}
+	return false
+}
+
+// parseNetscapeCookies parses Netscape cookie format, keeping only cookies
+// whose domain is skillshare.com or one of its subdomains.
 func parseNetscapeCookies(lines []string) string {
 	var cookies []string
 
 	for _, line := range lines {
-		line = strings.TrimSpace(line)
-		if line == "" || strings.HasPrefix(line, "#") {
+		line = strings.TrimRight(line, "\r\n")
+		if strings.TrimSpace(line) == "" {
+			continue
+		}
+
+		if strings.HasPrefix(line, httpOnlyPrefix) {
+			line = strings.TrimPrefix(line, httpOnlyPrefix)
+		} else if strings.HasPrefix(line, "#") {
 			continue
 		}
 
 		// Netscape cookie format: domain, flag, path, secure, expiration, name, value
 		fields := strings.Split(line, "\t")
-		if len(fields) >= 7 {
-			name := fields[5]
-			value := fields[6]
-			cookies = append(cookies, fmt.Sprintf("%s=%s", name, value))
+		if len(fields) < 7 {
+			continue
 		}
+
+		if !isSkillshareDomain(fields[0]) {
+			continue
+		}
+
+		name := strings.TrimSpace(fields[5])
+		value := strings.TrimSpace(fields[6])
+		if name == "" {
+			continue
+		}
+		cookies = append(cookies, fmt.Sprintf("%s=%s", name, value))
 	}
 
 	return strings.Join(cookies, "; ")
+}
+
+// isSkillshareDomain reports whether a cookie domain belongs to skillshare.com.
+func isSkillshareDomain(domain string) bool {
+	domain = strings.ToLower(strings.TrimPrefix(strings.TrimSpace(domain), "."))
+	return domain == "skillshare.com" || strings.HasSuffix(domain, ".skillshare.com")
 }
 
 // parseRawCookies parses raw cookie format (name=value; name2=value2)
