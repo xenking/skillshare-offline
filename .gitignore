@@ -1,6 +1,9 @@
-# Binaries
-skillshare-dl
-skillshare-dl.exe
+# Binaries (make build / go build / go install names)
+/skillshare-dl
+/skillshare-dl.exe
+/skillshare-offline
+/skillshare-offline.exe
+*.test
 bin/
 dist/
 

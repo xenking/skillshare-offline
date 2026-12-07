@@ -44,11 +44,18 @@ cd skillshare-offline
 go build -o skillshare-dl .
 ```
 
-`make` cross-compiles for Windows, Linux and macOS into `dist/` (e.g. `dist/skillshare-dl-linux-amd64`).
+Or with `make`:
+
+| Command          | What it does                                                                        |
+| ---------------- | ----------------------------------------------------------------------------------- |
+| `make build`     | Builds `./skillshare-dl` for this machine                                           |
+| `make check`     | Checks formatting, runs `go vet` and the tests (the video tests also need ffmpeg)   |
+| `make build-all` | Builds release binaries into `dist/`, e.g. `dist/skillshare-dl-windows-amd64.exe` |
 
 ### GitHub Actions
 
-This repository includes a GitHub Actions workflow that automatically builds and releases binaries for Windows, Linux, and macOS whenever a new tag (e.g., `v1.0.0`) is pushed.
+- **CI** (`.github/workflows/ci.yml`) checks formatting and runs `go vet`, the tests and a build of every platform on each push and pull request.
+- **Release** (`.github/workflows/release.yml`) runs the same checks, then builds binaries for Windows, Linux and macOS and publishes them whenever a tag like `v1.0.0` is pushed. Each binary reports that tag with `skillshare-dl version`.
 
 ## Usage
 

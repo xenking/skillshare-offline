@@ -88,6 +88,10 @@ func (c *Config) validate() error {
 
 var verbose bool
 
+// version is set at build time with -ldflags "-X main.version=..."
+// (see Makefile); plain `go build` and `go install` report "dev".
+var version = "dev"
+
 func (c *Config) Flags() *flag.FlagSet {
 	fs := flag.NewFlagSet("download", flag.ContinueOnError)
 	fs.StringVar(&c.CourseURL, "url", "", "Skillshare course URL")
@@ -135,7 +139,7 @@ func main() {
 	r := acmd.RunnerOf(cmds, acmd.Config{
 		AppName:        "skillshare-dl",
 		AppDescription: "Skillshare Offline Downloader",
-		Version:        "1.0.0",
+		Version:        version,
 	})
 
 	if err := r.Run(); err != nil {

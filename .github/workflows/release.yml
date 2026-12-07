@@ -9,8 +9,27 @@ permissions:
   contents: write
 
 jobs:
+  check:
+    name: Format, vet, test
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out code
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Install ffmpeg (for the end-to-end video tests)
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg
+
+      - name: Check
+        run: make check
+
   build:
-    name: Build
+    name: Build ${{ matrix.goos }}-${{ matrix.goarch }}
+    needs: check
     runs-on: ubuntu-latest
     strategy:
       matrix:
@@ -27,23 +46,16 @@ jobs:
       - name: Set up Go
         uses: actions/setup-go@v5
         with:
-          go-version: 1.25.5
+          go-version-file: go.mod
 
+      # Produces dist/skillshare-dl-<os>-<arch>, with .exe at the end on Windows.
       - name: Build
-        env:
-          GOOS: ${{ matrix.goos }}
-          GOARCH: ${{ matrix.goarch }}
-        run: |
-          BINARY_NAME="skillshare-offline"
-          if [ "${{ matrix.goos }}" = "windows" ]; then
-            BINARY_NAME="${BINARY_NAME}.exe"
-          fi
-          go build -v -o "dist/${BINARY_NAME}-${{ matrix.goos }}-${{ matrix.goarch }}${BINARY_EXT}" .
+        run: make dist-one GOOS=${{ matrix.goos }} GOARCH=${{ matrix.goarch }} VERSION=${{ github.ref_name }}
 
       - name: Upload Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: skillshare-offline-${{ matrix.goos }}-${{ matrix.goarch }}
+          name: skillshare-dl-${{ matrix.goos }}-${{ matrix.goarch }}
           path: dist/*
           if-no-files-found: error
 
@@ -56,10 +68,9 @@ jobs:
         uses: actions/download-artifact@v4
 
       - name: Create Release
-        id: create_release
         uses: softprops/action-gh-release@v2
         with:
           files: |
-            skillshare-offline-*/*
+            skillshare-dl-*/*
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
