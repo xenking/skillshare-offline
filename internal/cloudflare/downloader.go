@@ -368,9 +368,12 @@ func (d *Downloader) downloadFile(parent context.Context, urlStr, path string) e
 	return nil
 }
 
+// manifestURLRe splits a Cloudflare Stream manifest URL into its base URL
+// and video UID.
+var manifestURLRe = regexp.MustCompile(`^(https?://[^/]+)/([^/]+)/manifest/video\.m3u8`)
+
 func extractBaseURLAndUID(manifestURL string) (baseURL, uid string, err error) {
-	re := regexp.MustCompile(`^(https?://[^/]+)/([^/]+)/manifest/video\.m3u8`)
-	matches := re.FindStringSubmatch(manifestURL)
+	matches := manifestURLRe.FindStringSubmatch(manifestURL)
 	if len(matches) == 3 {
 		return matches[1], matches[2], nil
 	}
@@ -557,40 +560,6 @@ func copyFile(src, dst string) error {
 
 	_, err = io.Copy(destination, source)
 	return err
-}
-
-// ExtractVideoUID attempts to extract a Cloudflare video UID from various URL formats
-func ExtractVideoUID(urlStr string) (string, string, error) {
-	patterns := []string{
-		`(customer-[^.]+\.cloudflarestream\.com)/([a-f0-9]{32})`,
-		`(videodelivery\.net)/([a-f0-9]{32})`,
-		`(bytehighway\.net)/([a-f0-9]{32})`,
-	}
-
-	for _, pattern := range patterns {
-		re := regexp.MustCompile(pattern)
-		matches := re.FindStringSubmatch(urlStr)
-		if len(matches) == 3 {
-			domain := matches[1]
-			uid := matches[2]
-			return domain, uid, nil
-		}
-	}
-
-	hexRe := regexp.MustCompile(`[a-f0-9]{32}`)
-	if match := hexRe.FindString(urlStr); match != "" {
-		return "videodelivery.net", match, nil
-	}
-
-	return "", "", fmt.Errorf("could not extract video UID from: %s", urlStr)
-}
-
-// BuildManifestURLFromUID constructs a manifest URL from a video UID
-func BuildManifestURLFromUID(domain, uid string) string {
-	if domain == "" {
-		domain = "videodelivery.net"
-	}
-	return fmt.Sprintf("https://%s/%s/manifest/video.m3u8", domain, uid)
 }
 
 // maxFilenameBytes caps a cleaned title. Most file systems allow 255 bytes

@@ -43,13 +43,36 @@ func NewClient(cookies string, opts ...ClientOption) *Client {
 	return c
 }
 
+// classURLRe matches a class URL and captures its numeric ID.
+var classURLRe = regexp.MustCompile(`skillshare\.com/(?:en/)?classes/[^/]+/(\d+)`)
+
+const (
+	// apiUserAgent is sent to the Skillshare API.
+	apiUserAgent = "Skillshare/5.3.0; Android 9.0.1"
+	// webUserAgent is sent to the Skillshare website.
+	webUserAgent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+)
+
+// get sends a GET request with the given Accept, User-Agent and Referer
+// headers. Session cookies are added only for https Skillshare URLs.
+func (c *Client) get(ctx context.Context, url, accept, userAgent, referer string) (*http.Response, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Accept", accept)
+	req.Header.Set("User-Agent", userAgent)
+	req.Header.Set("Referer", referer)
+	SetCookieIfSafe(req, c.cookies)
+	return c.httpClient.Do(req)
+}
+
 // ParseCourseURL extracts the class ID from a Skillshare course URL
 func ParseCourseURL(url string) (int, error) {
 	// Match URLs like:
 	// https://www.skillshare.com/en/classes/class-name/1234567
 	// https://www.skillshare.com/classes/class-name/1234567
-	re := regexp.MustCompile(`skillshare\.com/(?:en/)?classes/[^/]+/(\d+)`)
-	matches := re.FindStringSubmatch(url)
+	matches := classURLRe.FindStringSubmatch(url)
 	if len(matches) < 2 {
 		return 0, fmt.Errorf("could not extract class ID from URL: %s", url)
 	}
@@ -66,20 +89,7 @@ func ParseCourseURL(url string) (int, error) {
 func (c *Client) FetchClassData(ctx context.Context, classID int) (*ClassData, error) {
 	url := fmt.Sprintf("https://api.skillshare.com/classes/%d", classID)
 
-	req, err := http.NewRequestWithContext(ctx, "GET", url, nil)
-	if err != nil {
-		return nil, err
-	}
-
-	req.Header = http.Header{
-		"Accept":     {"application/vnd.skillshare.class+json;,version=0.8"},
-		"User-Agent": {"Skillshare/5.3.0; Android 9.0.1"},
-		"Host":       {"api.skillshare.com"},
-		"Referer":    {"https://www.skillshare.com/"},
-	}
-	SetCookieIfSafe(req, c.cookies)
-
-	resp, err := c.httpClient.Do(req)
+	resp, err := c.get(ctx, url, "application/vnd.skillshare.class+json;,version=0.8", apiUserAgent, "https://www.skillshare.com/")
 	if err != nil {
 		return nil, err
 	}
@@ -110,94 +120,6 @@ func (c *Client) FetchClassData(ctx context.Context, classID int) (*ClassData, e
 	return &classData, nil
 }
 
-// FetchClassResources retrieves downloadable resources/attachments for a class
-func (c *Client) FetchClassResources(ctx context.Context, classID int) (*ClassResources, error) {
-	url := fmt.Sprintf("https://api.skillshare.com/classes/%d/attachments", classID)
-
-	req, err := http.NewRequestWithContext(ctx, "GET", url, nil)
-	if err != nil {
-		return nil, err
-	}
-
-	req.Header = http.Header{
-		"Accept":     {"application/json"},
-		"User-Agent": {"Skillshare/5.3.0; Android 9.0.1"},
-		"Host":       {"api.skillshare.com"},
-		"Referer":    {"https://www.skillshare.com/"},
-	}
-	SetCookieIfSafe(req, c.cookies)
-
-	resp, err := c.httpClient.Do(req)
-	if err != nil {
-		return nil, err
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("failed to fetch resources: status %d", resp.StatusCode)
-	}
-
-	body, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return nil, err
-	}
-
-	var resources ClassResources
-	if err := json.Unmarshal(body, &resources); err != nil {
-		return nil, fmt.Errorf("failed to parse resources response: %w", err)
-	}
-
-	return &resources, nil
-}
-
-// FetchProjects retrieves student projects for a class
-func (c *Client) FetchProjects(ctx context.Context, classSlug string, classSKU int) (*ProjectsResponse, error) {
-	url := fmt.Sprintf("https://www.skillshare.com/en/classes/%s/%d/projects?format=json", classSlug, classSKU)
-
-	req, err := http.NewRequestWithContext(ctx, "GET", url, nil)
-	if err != nil {
-		return nil, err
-	}
-
-	req.Header = http.Header{
-		"Accept":           {"application/json, text/javascript, */*; q=0.01"},
-		"User-Agent":       {"Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36"},
-		"Referer":          {fmt.Sprintf("https://www.skillshare.com/en/classes/%s/%d/projects", classSlug, classSKU)},
-		"X-Requested-With": {"XMLHttpRequest"},
-	}
-	SetCookieIfSafe(req, c.cookies)
-
-	resp, err := c.httpClient.Do(req)
-	if err != nil {
-		return nil, err
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("failed to fetch projects: status %d", resp.StatusCode)
-	}
-
-	body, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return nil, err
-	}
-
-	var projects ProjectsResponse
-	if err := json.Unmarshal(body, &projects); err != nil {
-		return nil, fmt.Errorf("failed to parse projects response: %w", err)
-	}
-
-	return &projects, nil
-}
-
-// ExtractCloudflareUID extracts the Cloudflare Stream video UID from the stream link
-func ExtractCloudflareUID(streamHref string) string {
-	// Stream href looks like: https://api.skillshare.com/sessions/{id}/stream
-	// We need to call this endpoint to get the actual Cloudflare stream URL
-	// For now, we'll extract from the video_hashed_id which contains the CF UID
-	return streamHref
-}
-
 // GetVideoStreamURL fetches the actual video stream URL from the session stream endpoint
 func (c *Client) GetVideoStreamURL(ctx context.Context, streamHref string) (string, error) {
 	if streamHref == "" {
@@ -209,20 +131,7 @@ func (c *Client) GetVideoStreamURL(ctx context.Context, streamHref string) (stri
 		streamHref = "https://api.skillshare.com" + streamHref
 	}
 
-	req, err := http.NewRequestWithContext(ctx, "GET", streamHref, nil)
-	if err != nil {
-		return "", err
-	}
-
-	req.Header = http.Header{
-		"Accept":     {"application/json"},
-		"User-Agent": {"Skillshare/5.3.0; Android 9.0.1"},
-		"Host":       {"api.skillshare.com"},
-		"Referer":    {"https://www.skillshare.com/"},
-	}
-	SetCookieIfSafe(req, c.cookies)
-
-	resp, err := c.httpClient.Do(req)
+	resp, err := c.get(ctx, streamHref, "application/json", apiUserAgent, "https://www.skillshare.com/")
 	if err != nil {
 		return "", err
 	}
@@ -468,19 +377,7 @@ func (c *Client) FetchProjectGuide(ctx context.Context, webURL string) (*Project
 	baseURL := strings.Split(webURL, "?")[0]
 	url := fmt.Sprintf("%s/projects?format=json", baseURL)
 
-	req, err := http.NewRequestWithContext(ctx, "GET", url, nil)
-	if err != nil {
-		return nil, err
-	}
-
-	req.Header = http.Header{
-		"Accept":     {"application/json"},
-		"User-Agent": {"Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"},
-		"Referer":    {baseURL},
-	}
-	SetCookieIfSafe(req, c.cookies)
-
-	resp, err := c.httpClient.Do(req)
+	resp, err := c.get(ctx, url, "application/json", webUserAgent, baseURL)
 	if err != nil {
 		return nil, err
 	}

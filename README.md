@@ -8,12 +8,12 @@ A modern, robust downloader for Skillshare courses that supports the new Cloudfl
 ## Features
 
 - **Cloudflare Streams Support**: Handles the new video delivery system that broke legacy downloaders.
-- **Parallel Downloads**: Fast, concurrent downloads (4 videos at once).
+- **Parallel Downloads**: Downloads several videos and their pieces at once (adjustable; 2 videos × 4 pieces by default).
 - **Quality Selection**: Cap the quality (e.g. `720p`) or default to the best available; list what a class offers with `--list-qualities`.
 - **Project Resources**: Downloads included class resources (zip, pdf, etc.) and instructions.
 - **Anti-Detection**: Built-in browser fingerprinting to bypass bot detection.
 - **Clean Organization**: Videos named and numbered correctly (e.g., `01. Introduction.mp4`).
-- **Resumable**: Skips files that are already downloaded.
+- **Resumable**: Skips files that are already downloaded, retries unfinished ones, and renames videos whose lesson number changed instead of downloading them again.
 
 ## Installation
 
@@ -86,6 +86,8 @@ Run `./skillshare-dl help` to list commands.
 | `--list-qualities` |       | List the qualities the class offers, then exit              | `false`         |
 | `--skip-videos`    |       | Skip video downloads (resources only)                       | `false`         |
 | `--skip-resources` |       | Skip class resources/attachments                            | `false`         |
+| `--parallel-videos`   |  | Videos downloaded at once (1–8)                          | `2`             |
+| `--parallel-segments` |  | Pieces of each video downloaded at once (1–16)           | `4`             |
 | `--verbose`        | `-v`  | Enable debug logging                                        | `false`         |
 
 `--quality` is a ceiling: you get that quality if the class has it, otherwise the next lower one. If every stream is higher, the smallest one is used.

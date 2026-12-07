@@ -277,3 +277,13 @@ func TestDownloadVideoWithAudioRealFFmpeg(t *testing.T) {
 		}
 	}
 }
+
+func TestExtractBaseURLAndUID(t *testing.T) {
+	base, uid, err := extractBaseURLAndUID("https://customer-abc.cloudflarestream.com/" + testUID + "/manifest/video.m3u8?x=1")
+	if err != nil || base != "https://customer-abc.cloudflarestream.com" || uid != testUID {
+		t.Errorf("got %q, %q, %v", base, uid, err)
+	}
+	if _, _, err := extractBaseURLAndUID("https://example.com/video.mp4"); err == nil {
+		t.Error("expected an error for a non-manifest URL")
+	}
+}

@@ -55,6 +55,35 @@ type Config struct {
 	SkipVideos    bool
 	SkipResources bool
 	ListQualities bool
+
+	ParallelVideos   int
+	ParallelSegments int
+}
+
+const (
+	defaultParallelVideos = 2
+	maxParallelVideos     = 8
+	maxParallelSegments   = 16
+)
+
+// validate checks option values before any network work starts.
+func (c *Config) validate() error {
+	if c.CourseURL == "" {
+		return fmt.Errorf("course URL is required (use --url)")
+	}
+	if c.SkipVideos && c.SkipResources && !c.ListQualities {
+		return fmt.Errorf("--skip-videos and --skip-resources together leave nothing to download")
+	}
+	if c.ParallelVideos < 1 || c.ParallelVideos > maxParallelVideos {
+		return fmt.Errorf("--parallel-videos must be between 1 and %d", maxParallelVideos)
+	}
+	if c.ParallelSegments < 1 || c.ParallelSegments > maxParallelSegments {
+		return fmt.Errorf("--parallel-segments must be between 1 and %d", maxParallelSegments)
+	}
+	if _, err := cloudflare.ParseQuality(c.Quality); err != nil {
+		return err
+	}
+	return nil
 }
 
 var verbose bool
@@ -69,6 +98,8 @@ func (c *Config) Flags() *flag.FlagSet {
 	fs.StringVar(&c.Quality, "quality", "", "Highest quality to download, e.g. 720p, 1080 or 1920x1080 (default: best available)")
 	fs.StringVar(&c.Quality, "q", "", "Highest quality to download (shorthand)")
 	fs.BoolVar(&c.ListQualities, "list-qualities", false, "List the video qualities this class offers, then exit")
+	fs.IntVar(&c.ParallelVideos, "parallel-videos", defaultParallelVideos, fmt.Sprintf("How many videos to download at once (1-%d)", maxParallelVideos))
+	fs.IntVar(&c.ParallelSegments, "parallel-segments", cloudflare.DefaultSegmentConcurrency, fmt.Sprintf("How many pieces of each video to download at once (1-%d)", maxParallelSegments))
 	fs.BoolVar(&c.Verbose, "verbose", false, "enable verbose output")
 	fs.BoolVar(&c.Verbose, "v", false, "enable verbose output (shorthand)")
 	fs.BoolVar(&c.SkipVideos, "skip-videos", false, "Skip video downloads")
@@ -91,8 +122,8 @@ func main() {
 					return err
 				}
 
-				if cfg.CourseURL == "" {
-					return fmt.Errorf("course URL is required (use --url)")
+				if err := cfg.validate(); err != nil {
+					return err
 				}
 
 				verbose = cfg.Verbose
@@ -210,7 +241,7 @@ func runDownload(ctx context.Context, cfg Config) error {
 	}
 
 	// Create cloudflare downloader
-	downloader := cloudflare.NewDownloader(cloudflare.Options{})
+	downloader := cloudflare.NewDownloader(cloudflare.Options{SegmentConcurrency: cfg.ParallelSegments})
 	defer downloader.Close()
 
 	lessons := classData.ToLessons()
@@ -234,7 +265,7 @@ func runDownload(ctx context.Context, cfg Config) error {
 	var successCount int32
 	var failCount int32
 	var wg sync.WaitGroup
-	sem := make(chan struct{}, 4)
+	sem := make(chan struct{}, cfg.ParallelVideos)
 
 	for i, lesson := range lessons {
 		if ctx.Err() != nil {
