@@ -16,6 +16,7 @@ import (
 	"github.com/xenking/skillshare-offline/internal/cloudflare"
 	"github.com/xenking/skillshare-offline/internal/fsutil"
 	"github.com/xenking/skillshare-offline/internal/redact"
+	"github.com/xenking/skillshare-offline/internal/skillshare"
 )
 
 func TestDownloadFileSuccess(t *testing.T) {
@@ -237,5 +238,56 @@ func TestFormatQualities(t *testing.T) {
 	}
 	if !strings.Contains(formatQualities("X", nil), "none listed") {
 		t.Error("empty list not reported")
+	}
+}
+
+// TestListQualitiesEndToEnd runs --list-qualities against a local server
+// standing in for both the Skillshare API and the video CDN.
+func TestListQualitiesEndToEnd(t *testing.T) {
+	const uid = "0123456789abcdef0123456789abcdef"
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Host == "api.skillshare.com" && r.URL.Path == "/sessions/2/stream":
+			w.Write([]byte(`{"url":"https://videodelivery.net/` + uid + `/manifest/video.m3u8"}`))
+		case r.Host == "videodelivery.net" && r.URL.Path == "/"+uid+"/manifest/video.m3u8":
+			w.Write([]byte("#EXTM3U\n" +
+				"#EXT-X-STREAM-INF:BANDWIDTH=800000,RESOLUTION=640x360\nstream_360.m3u8\n" +
+				"#EXT-X-STREAM-INF:BANDWIDTH=5000000,RESOLUTION=1920x1080\nstream_1080.m3u8\n"))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	addr := srv.Listener.Addr().String()
+	tr := &http.Transport{
+		DialContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
+			return (&net.Dialer{}).DialContext(ctx, network, addr)
+		},
+		TLSClientConfig: &tls.Config{InsecureSkipVerify: true}, // test certificate
+	}
+	client := skillshare.NewClient("session=secret", skillshare.WithTransport(tr))
+	downloader := cloudflare.NewDownloader(cloudflare.Options{HTTPClient: &http.Client{Transport: tr}})
+	defer downloader.Close()
+
+	lessons := []skillshare.Lesson{
+		{Title: "Welcome (no video)"},
+		{Title: "Getting started", StreamURL: "/sessions/2/stream"},
+	}
+	var out strings.Builder
+	if err := listQualities(context.Background(), &out, client, downloader, lessons); err != nil {
+		t.Fatal(err)
+	}
+	got := out.String()
+	i1080, i360 := strings.Index(got, "1080p"), strings.Index(got, "360p")
+	if i1080 < 0 || i360 < 0 || i1080 > i360 {
+		t.Errorf("want 1080p listed before 360p:\n%s", got)
+	}
+	if !strings.Contains(got, `"Getting started"`) {
+		t.Errorf("should name the lesson it checked:\n%s", got)
+	}
+
+	if err := listQualities(context.Background(), &out, client, downloader, lessons[:1]); err == nil {
+		t.Error("expected an error when no lesson has a video")
 	}
 }

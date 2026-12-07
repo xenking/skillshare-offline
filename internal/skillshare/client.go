@@ -20,13 +20,27 @@ type Client struct {
 	cookies    string
 }
 
+// ClientOption configures a Client.
+type ClientOption func(*Client)
+
+// WithTransport makes the client send requests through rt. Tests use it to
+// reach a local server. Timeouts and the cookie-safe redirect rule still
+// apply.
+func WithTransport(rt http.RoundTripper) ClientOption {
+	return func(c *Client) { c.httpClient.Transport = rt }
+}
+
 // NewClient creates a new Skillshare API client
-func NewClient(cookies string) *Client {
-	return &Client{
+func NewClient(cookies string, opts ...ClientOption) *Client {
+	c := &Client{
 		// API responses are small JSON documents, so a total timeout is safe.
 		httpClient: &http.Client{Timeout: 60 * time.Second, CheckRedirect: CheckRedirect},
 		cookies:    cookies,
 	}
+	for _, opt := range opts {
+		opt(c)
+	}
+	return c
 }
 
 // ParseCourseURL extracts the class ID from a Skillshare course URL

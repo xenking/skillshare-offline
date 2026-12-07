@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"net/http"
 	"net/url"
 	"os"
 	"os/exec"
@@ -39,24 +40,46 @@ func CheckFFmpeg() error {
 	return nil
 }
 
+// DefaultSegmentConcurrency is how many segments of one video download at
+// once when Options.SegmentConcurrency is not set.
+const DefaultSegmentConcurrency = 4
+
 // Downloader handles downloading videos from Cloudflare Streams
 type Downloader struct {
-	httpClient  *httpcloak.Client
+	http        fetcher
 	concurrency int
 }
 
-// NewDownloader creates a new Cloudflare Stream downloader with Chrome-like fingerprinting
-func NewDownloader() *Downloader {
-	return &Downloader{
-		httpClient:  httpcloak.New("firefox-133"),
-		concurrency: 10,
+// Options configures a Downloader. The zero value is ready to use.
+type Options struct {
+	// SegmentConcurrency is how many segments of one video download at once.
+	// 0 means DefaultSegmentConcurrency.
+	SegmentConcurrency int
+
+	// HTTPClient, if set, is used instead of the default browser-like
+	// client. Tests use it to talk to a local server.
+	HTTPClient *http.Client
+}
+
+// NewDownloader creates a Cloudflare Stream downloader. Its HTTP client uses
+// a Firefox TLS fingerprint unless opts.HTTPClient is set.
+func NewDownloader(opts Options) *Downloader {
+	d := &Downloader{concurrency: opts.SegmentConcurrency}
+	if d.concurrency <= 0 {
+		d.concurrency = DefaultSegmentConcurrency
 	}
+	if opts.HTTPClient != nil {
+		d.http = stdFetcher{opts.HTTPClient}
+	} else {
+		d.http = cloakFetcher{httpcloak.New("firefox-133")}
+	}
+	return d
 }
 
 // Close releases resources used by the downloader
 func (d *Downloader) Close() {
-	if d.httpClient != nil {
-		d.httpClient.Close()
+	if d.http != nil {
+		d.http.Close()
 	}
 }
 
@@ -197,17 +220,7 @@ func resolutionsFromVariants(variants []*m3u8.Variant) []Resolution {
 }
 
 func (d *Downloader) fetchMasterPlaylist(ctx context.Context, urlStr string) (*m3u8.MasterPlaylist, error) {
-	resp, err := d.httpClient.Get(ctx, urlStr)
-	if err != nil {
-		return nil, err
-	}
-	defer resp.Close()
-
-	if resp.StatusCode != 200 {
-		return nil, fmt.Errorf("HTTP %d fetching playlist", resp.StatusCode)
-	}
-
-	body, err := resp.Bytes()
+	body, err := d.readPlaylist(ctx, urlStr, "master")
 	if err != nil {
 		return nil, err
 	}
@@ -225,17 +238,7 @@ func (d *Downloader) fetchMasterPlaylist(ctx context.Context, urlStr string) (*m
 }
 
 func (d *Downloader) downloadSegments(ctx context.Context, manifestURL, baseURL, outputDir string, isAudio bool) ([]string, error) {
-	resp, err := d.httpClient.Get(ctx, manifestURL)
-	if err != nil {
-		return nil, err
-	}
-	defer resp.Close()
-
-	if resp.StatusCode != 200 {
-		return nil, fmt.Errorf("HTTP %d fetching media playlist", resp.StatusCode)
-	}
-
-	body, err := resp.Bytes()
+	body, err := d.readPlaylist(ctx, manifestURL, "media")
 	if err != nil {
 		return nil, err
 	}
@@ -343,11 +346,11 @@ func (d *Downloader) downloadFile(parent context.Context, urlStr, path string) e
 	ctx, cancel := context.WithCancel(parent)
 	defer cancel()
 
-	resp, err := d.httpClient.Get(ctx, urlStr)
+	resp, err := d.http.Get(ctx, urlStr)
 	if err != nil {
 		return err
 	}
-	defer resp.Close()
+	defer resp.Body.Close()
 
 	if resp.StatusCode != 200 {
 		return fmt.Errorf("HTTP %d downloading %s", resp.StatusCode, urlStr)

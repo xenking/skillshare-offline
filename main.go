@@ -4,6 +4,7 @@ import (
 	"context"
 	"flag"
 	"fmt"
+	"io"
 	"log"
 	"net"
 	"net/http"
@@ -166,7 +167,9 @@ func runDownload(ctx context.Context, cfg Config) error {
 	printInfo(fmt.Sprintf("Videos: %d | Duration: %s", classData.NumVideos, classData.TotalVideosDuration))
 
 	if cfg.ListQualities {
-		return listQualities(ctx, client, classData.ToLessons())
+		downloader := cloudflare.NewDownloader(cloudflare.Options{})
+		defer downloader.Close()
+		return listQualities(ctx, os.Stdout, client, downloader, classData.ToLessons())
 	}
 
 	// Output directory
@@ -207,11 +210,24 @@ func runDownload(ctx context.Context, cfg Config) error {
 	}
 
 	// Create cloudflare downloader
-	downloader := cloudflare.NewDownloader()
+	downloader := cloudflare.NewDownloader(cloudflare.Options{})
 	defer downloader.Close()
 
 	lessons := classData.ToLessons()
 	totalLessons := len(lessons)
+
+	// Reuse videos saved under a different lesson number by an earlier run.
+	wanted := make([]string, len(lessons))
+	for i, lesson := range lessons {
+		wanted[i] = videoFilename(i+1, cloudflare.SafeFilename(lesson.Title))
+	}
+	renamed, err := reuseRenumberedVideos(classDir, wanted)
+	for _, r := range renamed {
+		printInfo("Renumbered: " + r)
+	}
+	if err != nil {
+		log.Printf("WARN: Could not renumber existing videos: %v", err)
+	}
 
 	printInfo(fmt.Sprintf("Downloading %d videos...", totalLessons))
 
@@ -257,8 +273,7 @@ func runDownload(ctx context.Context, cfg Config) error {
 				return
 			}
 
-			safeTitle := cloudflare.SafeFilename(lesson.Title)
-			outputFile := filepath.Join(classDir, fmt.Sprintf("%02d. %s.mp4", i+1, safeTitle))
+			outputFile := filepath.Join(classDir, wanted[i])
 
 			if _, err := os.Stat(outputFile); err == nil {
 				if verbose {
@@ -458,10 +473,7 @@ func resourceFilename(title, rawURL string) string {
 
 // listQualities prints the video qualities offered for the class, using
 // the first lesson that has a video.
-func listQualities(ctx context.Context, client *skillshare.Client, lessons []skillshare.Lesson) error {
-	downloader := cloudflare.NewDownloader()
-	defer downloader.Close()
-
+func listQualities(ctx context.Context, w io.Writer, client *skillshare.Client, downloader *cloudflare.Downloader, lessons []skillshare.Lesson) error {
 	for _, lesson := range lessons {
 		if lesson.StreamURL == "" {
 			continue
@@ -474,7 +486,7 @@ func listQualities(ctx context.Context, client *skillshare.Client, lessons []ski
 		if err != nil {
 			return fmt.Errorf("failed to read qualities: %w", err)
 		}
-		fmt.Print(formatQualities(lesson.Title, resolutions))
+		fmt.Fprint(w, formatQualities(lesson.Title, resolutions))
 		return nil
 	}
 	return fmt.Errorf("no lesson with a video found")

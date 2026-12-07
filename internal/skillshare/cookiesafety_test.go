@@ -126,8 +126,7 @@ func TestClientDoesNotSendCookiesToOtherHosts(t *testing.T) {
 		w.Header().Set("Content-Type", "application/json")
 		w.Write([]byte(`{"url":"https://videodelivery.net/0123456789abcdef0123456789abcdef/manifest/video.m3u8"}`))
 	})
-	c := NewClient("session=secret")
-	c.httpClient.Transport = tr
+	c := NewClient("session=secret", WithTransport(tr))
 
 	if _, err := c.GetVideoStreamURL(context.Background(), "https://stream.example.net/sessions/1/stream"); err != nil {
 		t.Fatal(err)
@@ -151,8 +150,7 @@ func TestStreamErrorDoesNotIncludeBody(t *testing.T) {
 		w.Header().Set("Content-Type", "application/json")
 		w.Write([]byte(`{"email":"someone@example.com","note":"nothing useful"}`))
 	})
-	c := NewClient("session=secret")
-	c.httpClient.Transport = tr
+	c := NewClient("session=secret", WithTransport(tr))
 
 	_, err := c.GetVideoStreamURL(context.Background(), "/sessions/1/stream")
 	if err == nil {
