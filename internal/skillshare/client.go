@@ -22,7 +22,7 @@ type Client struct {
 func NewClient(cookies string) *Client {
 	return &Client{
 		// API responses are small JSON documents, so a total timeout is safe.
-		httpClient: &http.Client{Timeout: 60 * time.Second},
+		httpClient: &http.Client{Timeout: 60 * time.Second, CheckRedirect: CheckRedirect},
 		cookies:    cookies,
 	}
 }
@@ -60,8 +60,8 @@ func (c *Client) FetchClassData(ctx context.Context, classID int) (*ClassData, e
 		"User-Agent": {"Skillshare/5.3.0; Android 9.0.1"},
 		"Host":       {"api.skillshare.com"},
 		"Referer":    {"https://www.skillshare.com/"},
-		"Cookie":     {c.cookies},
 	}
+	SetCookieIfSafe(req, c.cookies)
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
@@ -108,8 +108,8 @@ func (c *Client) FetchClassResources(ctx context.Context, classID int) (*ClassRe
 		"User-Agent": {"Skillshare/5.3.0; Android 9.0.1"},
 		"Host":       {"api.skillshare.com"},
 		"Referer":    {"https://www.skillshare.com/"},
-		"Cookie":     {c.cookies},
 	}
+	SetCookieIfSafe(req, c.cookies)
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
@@ -147,9 +147,9 @@ func (c *Client) FetchProjects(ctx context.Context, classSlug string, classSKU i
 		"Accept":           {"application/json, text/javascript, */*; q=0.01"},
 		"User-Agent":       {"Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36"},
 		"Referer":          {fmt.Sprintf("https://www.skillshare.com/en/classes/%s/%d/projects", classSlug, classSKU)},
-		"Cookie":           {c.cookies},
 		"X-Requested-With": {"XMLHttpRequest"},
 	}
+	SetCookieIfSafe(req, c.cookies)
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
@@ -203,8 +203,8 @@ func (c *Client) GetVideoStreamURL(ctx context.Context, streamHref string) (stri
 		"User-Agent": {"Skillshare/5.3.0; Android 9.0.1"},
 		"Host":       {"api.skillshare.com"},
 		"Referer":    {"https://www.skillshare.com/"},
-		"Cookie":     {c.cookies},
 	}
+	SetCookieIfSafe(req, c.cookies)
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
@@ -263,7 +263,9 @@ func (c *Client) GetVideoStreamURL(ctx context.Context, streamHref string) (stri
 		return fmt.Sprintf("https://videodelivery.net/%s/manifest/video.m3u8", uidMatches), nil
 	}
 
-	return "", fmt.Errorf("could not find video URL in response: %s", bodyStr[:min(len(bodyStr), 500)])
+	// Don't print the response itself: it can contain account details or
+	// signed links.
+	return "", fmt.Errorf("could not find video URL in stream response (%d bytes, content type %q)", len(body), resp.Header.Get("Content-Type"))
 }
 
 // ParseCookiesFromFile reads cookies from a cookies file and returns a Cookie
@@ -422,8 +424,8 @@ func (c *Client) FetchProjectGuide(ctx context.Context, webURL string) (*Project
 		"Accept":     {"application/json"},
 		"User-Agent": {"Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"},
 		"Referer":    {baseURL},
-		"Cookie":     {c.cookies},
 	}
+	SetCookieIfSafe(req, c.cookies)
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {

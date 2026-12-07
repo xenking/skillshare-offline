@@ -17,6 +17,7 @@ import (
 	"github.com/cristalhq/acmd"
 	"github.com/xenking/skillshare-offline/internal/cloudflare"
 	"github.com/xenking/skillshare-offline/internal/fsutil"
+	"github.com/xenking/skillshare-offline/internal/redact"
 	"github.com/xenking/skillshare-offline/internal/skillshare"
 )
 
@@ -27,15 +28,19 @@ var resourceIdleTimeout = 60 * time.Second
 // resourceHTTPClient downloads class resources. It times out stuck
 // connections and slow responses; stalled bodies are handled by
 // resourceIdleTimeout.
-var resourceHTTPClient = &http.Client{
-	Transport: &http.Transport{
-		Proxy:                 http.ProxyFromEnvironment,
-		DialContext:           (&net.Dialer{Timeout: 30 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
-		TLSHandshakeTimeout:   15 * time.Second,
-		ResponseHeaderTimeout: 60 * time.Second,
-		IdleConnTimeout:       90 * time.Second,
-		ForceAttemptHTTP2:     true,
-	},
+var resourceHTTPClient = newResourceHTTPClient(&http.Transport{
+	Proxy:                 http.ProxyFromEnvironment,
+	DialContext:           (&net.Dialer{Timeout: 30 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
+	TLSHandshakeTimeout:   15 * time.Second,
+	ResponseHeaderTimeout: 60 * time.Second,
+	IdleConnTimeout:       90 * time.Second,
+	ForceAttemptHTTP2:     true,
+})
+
+// newResourceHTTPClient returns a client that never forwards the Skillshare
+// session cookies when a download redirects to another host.
+func newResourceHTTPClient(transport http.RoundTripper) *http.Client {
+	return &http.Client{Transport: transport, CheckRedirect: skillshare.CheckRedirect}
 }
 
 type Config struct {
@@ -98,13 +103,13 @@ func main() {
 	})
 
 	if err := r.Run(); err != nil {
-		log.Printf("Error: %v", err)
+		log.Printf("Error: %v", redact.Error(err))
 		os.Exit(1)
 	}
 }
 
 func runDownload(ctx context.Context, cfg Config) error {
-	printInfo(fmt.Sprintf("Starting download for %s", cfg.CourseURL))
+	printInfo(fmt.Sprintf("Starting download for %s", redact.String(cfg.CourseURL)))
 
 	if ctx.Err() != nil {
 		return ctx.Err()
@@ -234,7 +239,7 @@ func runDownload(ctx context.Context, cfg Config) error {
 
 			videoURL, err := client.GetVideoStreamURL(ctx, lesson.StreamURL)
 			if err != nil {
-				log.Printf("WARN: [%d] Failed to get video URL: %v", i+1, err)
+				log.Printf("WARN: [%d] Failed to get video URL: %v", i+1, redact.Error(err))
 				atomic.AddInt32(&failCount, 1)
 				return
 			}
@@ -253,7 +258,7 @@ func runDownload(ctx context.Context, cfg Config) error {
 			printInfo(fmt.Sprintf("Downloading [%d/%d]: %s", i+1, totalLessons, lesson.Title))
 			if err := downloader.DownloadVideo(ctx, videoURL, outputFile, cfg.Quality); err != nil {
 				if ctx.Err() == nil {
-					log.Printf("ERROR: [%d] Download failed: %v", i+1, err)
+					log.Printf("ERROR: [%d] Download failed: %v", i+1, redact.Error(err))
 				}
 				atomic.AddInt32(&failCount, 1)
 				return
@@ -312,7 +317,7 @@ func downloadResources(ctx context.Context, client *skillshare.Client, webURL, r
 		if ctx.Err() != nil {
 			return 0
 		}
-		log.Printf("WARN: Fetching project guide failed: %v", err)
+		log.Printf("WARN: Fetching project guide failed: %v", redact.Error(err))
 		return 1
 	}
 
@@ -370,7 +375,7 @@ func downloadResources(ctx context.Context, client *skillshare.Client, webURL, r
 			if ctx.Err() != nil {
 				return failures
 			}
-			log.Printf("ERROR: Failed resource %s: %v", filename, err)
+			log.Printf("ERROR: Failed resource %s: %v", filename, redact.Error(err))
 			failures++
 		}
 	}
@@ -389,9 +394,9 @@ func downloadFile(ctx context.Context, urlStr, outputPath, cookies string) error
 		return err
 	}
 	req.Header.Set("User-Agent", "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36")
-	if cookies != "" {
-		req.Header.Set("Cookie", cookies)
-	}
+	// Attachments are often stored on other hosts (e.g. cloud storage).
+	// Only send the session cookies to Skillshare itself.
+	skillshare.SetCookieIfSafe(req, cookies)
 
 	resp, err := resourceHTTPClient.Do(req)
 	if err != nil {

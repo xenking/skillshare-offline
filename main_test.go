@@ -2,15 +2,19 @@ package main
 
 import (
 	"context"
+	"crypto/tls"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/xenking/skillshare-offline/internal/fsutil"
+	"github.com/xenking/skillshare-offline/internal/redact"
 )
 
 func TestDownloadFileSuccess(t *testing.T) {
@@ -125,5 +129,79 @@ func assertNotExist(t *testing.T, path string) {
 	t.Helper()
 	if _, err := os.Stat(path); !os.IsNotExist(err) {
 		t.Errorf("%s should not exist", filepath.Base(path))
+	}
+}
+
+// TestDownloadFileCookieOnlyToSkillshare checks that resource downloads send
+// the session cookies to Skillshare, but not to other hosts or after a
+// redirect to another host.
+func TestDownloadFileCookieOnlyToSkillshare(t *testing.T) {
+	var mu sync.Mutex
+	got := map[string]string{}
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		got[r.Host] = r.Header.Get("Cookie")
+		mu.Unlock()
+		if r.Host == "www.skillshare.com" && r.URL.Path == "/redirect" {
+			http.Redirect(w, r, "https://storage.example.net/b.zip", http.StatusFound)
+			return
+		}
+		w.Write([]byte("data"))
+	}))
+	defer srv.Close()
+
+	addr := srv.Listener.Addr().String()
+	old := resourceHTTPClient
+	resourceHTTPClient = newResourceHTTPClient(&http.Transport{
+		DialContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
+			return (&net.Dialer{}).DialContext(ctx, network, addr)
+		},
+		TLSClientConfig: &tls.Config{InsecureSkipVerify: true}, // test certificate
+	})
+	defer func() { resourceHTTPClient = old }()
+
+	dir := t.TempDir()
+	dl := func(url, name string) {
+		t.Helper()
+		if err := downloadFile(context.Background(), url, filepath.Join(dir, name), "session=secret"); err != nil {
+			t.Fatalf("%s: %v", url, err)
+		}
+	}
+	dl("https://www.skillshare.com/a.zip", "a.zip")
+	dl("https://cdn.example.net/c.zip", "c.zip")
+	dl("https://www.skillshare.com/redirect", "b.zip")
+
+	mu.Lock()
+	defer mu.Unlock()
+	if got["www.skillshare.com"] != "session=secret" {
+		t.Errorf("Skillshare got cookie %q, want session=secret", got["www.skillshare.com"])
+	}
+	if c := got["cdn.example.net"]; c != "" {
+		t.Errorf("cookie sent to other host: %q", c)
+	}
+	if c, ok := got["storage.example.net"]; !ok || c != "" {
+		t.Errorf("redirect target: requested=%v cookie=%q, want requested with no cookie", ok, c)
+	}
+}
+
+// TestDownloadFileErrorRedacted checks that signed links in a failing
+// resource URL are hidden when the error is printed.
+func TestDownloadFileErrorRedacted(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := ln.Addr().String()
+	ln.Close() // nothing listens now, so the request fails
+
+	err = downloadFile(context.Background(), "http://"+addr+"/f.zip?X-Amz-Signature=topsecret", filepath.Join(t.TempDir(), "f.zip"), "")
+	if err == nil {
+		t.Fatal("expected an error")
+	}
+	if !strings.Contains(err.Error(), "topsecret") {
+		t.Skip("error message no longer contains the URL; nothing to redact")
+	}
+	if msg := redact.Error(err).Error(); strings.Contains(msg, "topsecret") {
+		t.Errorf("signature still visible: %q", msg)
 	}
 }
