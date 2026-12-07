@@ -4,19 +4,39 @@ import (
 	"context"
 	"flag"
 	"fmt"
-	"io"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/cristalhq/acmd"
 	"github.com/xenking/skillshare-offline/internal/cloudflare"
+	"github.com/xenking/skillshare-offline/internal/fsutil"
 	"github.com/xenking/skillshare-offline/internal/skillshare"
 )
+
+// resourceIdleTimeout aborts a resource download when no data arrives for
+// this long. There is no limit on total time, so large files still work.
+var resourceIdleTimeout = 60 * time.Second
+
+// resourceHTTPClient downloads class resources. It times out stuck
+// connections and slow responses; stalled bodies are handled by
+// resourceIdleTimeout.
+var resourceHTTPClient = &http.Client{
+	Transport: &http.Transport{
+		Proxy:                 http.ProxyFromEnvironment,
+		DialContext:           (&net.Dialer{Timeout: 30 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
+		TLSHandshakeTimeout:   15 * time.Second,
+		ResponseHeaderTimeout: 60 * time.Second,
+		IdleConnTimeout:       90 * time.Second,
+		ForceAttemptHTTP2:     true,
+	},
+}
 
 type Config struct {
 	CourseURL     string
@@ -97,6 +117,13 @@ func runDownload(ctx context.Context, cfg Config) error {
 	}
 	printInfo(fmt.Sprintf("Class ID: %d", classID))
 
+	// Fail before downloading anything if ffmpeg is missing.
+	if !cfg.SkipVideos {
+		if err := cloudflare.CheckFFmpeg(); err != nil {
+			return err
+		}
+	}
+
 	// Load cookies
 	cookieData, err := os.ReadFile(cfg.CookieFile)
 	if err != nil {
@@ -135,6 +162,7 @@ func runDownload(ctx context.Context, cfg Config) error {
 	printInfo(fmt.Sprintf("Output Dir: %s", classDir))
 
 	// Download resources
+	var resourceFailures int
 	if !cfg.SkipResources {
 		resourceDir := filepath.Join(classDir, "resources")
 		os.MkdirAll(resourceDir, 0o755)
@@ -145,7 +173,7 @@ func runDownload(ctx context.Context, cfg Config) error {
 		}
 
 		printInfo("Fetching resources...")
-		downloadResources(ctx, client, targetURL, resourceDir, cookies)
+		resourceFailures = downloadResources(ctx, client, targetURL, resourceDir, cookies)
 
 		if empty, _ := os.ReadDir(resourceDir); len(empty) == 0 {
 			os.Remove(resourceDir)
@@ -154,7 +182,10 @@ func runDownload(ctx context.Context, cfg Config) error {
 
 	if cfg.SkipVideos {
 		printInfo("Skipping video downloads as requested")
-		return nil
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		return summaryError(0, 0, resourceFailures)
 	}
 
 	// Create cloudflare downloader
@@ -172,11 +203,8 @@ func runDownload(ctx context.Context, cfg Config) error {
 	sem := make(chan struct{}, 4)
 
 	for i, lesson := range lessons {
-		select {
-		case <-ctx.Done():
-			printInfo("Download cancelled by user")
-			goto CancelExit
-		default:
+		if ctx.Err() != nil {
+			break // cancelled: start nothing new, but wait for running downloads below
 		}
 
 		wg.Add(1)
@@ -228,7 +256,6 @@ func runDownload(ctx context.Context, cfg Config) error {
 					log.Printf("ERROR: [%d] Download failed: %v", i+1, err)
 				}
 				atomic.AddInt32(&failCount, 1)
-				os.Remove(outputFile)
 				return
 			}
 
@@ -236,9 +263,10 @@ func runDownload(ctx context.Context, cfg Config) error {
 		}(i, lesson)
 	}
 
+	// Always wait, even when cancelled, so ffmpeg and partial files are
+	// cleaned up before the program exits.
 	wg.Wait()
 
-CancelExit:
 	if ctx.Err() != nil {
 		printInfo("Process interrupted. Exiting gracefully...")
 		return ctx.Err()
@@ -249,19 +277,43 @@ CancelExit:
 	if failCount > 0 {
 		printInfo(fmt.Sprintf("Failed: %d videos", failCount))
 	}
+	if resourceFailures > 0 {
+		printInfo(fmt.Sprintf("Failed: %d resources", resourceFailures))
+	}
 
-	return nil
+	return summaryError(int(failCount), totalLessons, resourceFailures)
+}
+
+// summaryError returns an error when anything failed, so the program exits
+// with a non-zero status that scripts can detect.
+func summaryError(failedVideos, totalVideos, failedResources int) error {
+	var parts []string
+	if failedVideos > 0 {
+		parts = append(parts, fmt.Sprintf("%d of %d videos failed", failedVideos, totalVideos))
+	}
+	if failedResources > 0 {
+		parts = append(parts, fmt.Sprintf("%d resources failed", failedResources))
+	}
+	if len(parts) == 0 {
+		return nil
+	}
+	return fmt.Errorf("%s; run the same command again to retry", strings.Join(parts, ", "))
 }
 
 func printInfo(msg string) {
 	log.Println(msg)
 }
 
-func downloadResources(ctx context.Context, client *skillshare.Client, webURL, resourceDir string, cookies string) {
+// downloadResources saves the project instructions and attachments and
+// returns how many of them failed.
+func downloadResources(ctx context.Context, client *skillshare.Client, webURL, resourceDir string, cookies string) int {
 	guide, err := client.FetchProjectGuide(ctx, webURL)
 	if err != nil {
+		if ctx.Err() != nil {
+			return 0
+		}
 		log.Printf("WARN: Fetching project guide failed: %v", err)
-		return
+		return 1
 	}
 
 	attachments := guide.ProjectGuide.Attachments
@@ -271,8 +323,10 @@ func downloadResources(ctx context.Context, client *skillshare.Client, webURL, r
 		if verbose {
 			log.Println("No resources available")
 		}
-		return
+		return 0
 	}
+
+	failures := 0
 
 	if instructions != "" {
 		instPath := filepath.Join(resourceDir, "Project_Instructions.html")
@@ -282,16 +336,17 @@ func downloadResources(ctx context.Context, client *skillshare.Client, webURL, r
 <style>body { font-family: sans-serif; max-width: 800px; margin: 2em auto; padding: 0 1em; line-height: 1.6; } img { max-width: 100%%; }</style>
 </head><body><h1>Project Instructions</h1>%s</body></html>`, instructions)
 
-		if err := os.WriteFile(instPath, []byte(htmlContent), 0o644); err == nil {
-			if verbose {
-				log.Println("Saved Project_Instructions.html")
-			}
+		if err := fsutil.CopyToFileAtomic(instPath, strings.NewReader(htmlContent)); err != nil {
+			log.Printf("ERROR: Failed to save Project_Instructions.html: %v", err)
+			failures++
+		} else if verbose {
+			log.Println("Saved Project_Instructions.html")
 		}
 	}
 
 	for _, att := range attachments {
 		if ctx.Err() != nil {
-			return
+			return failures
 		}
 
 		if att.URL == "" {
@@ -312,13 +367,24 @@ func downloadResources(ctx context.Context, client *skillshare.Client, webURL, r
 		printInfo(fmt.Sprintf("Downloading Resource: %s (%s)", filename, att.Size))
 
 		if err := downloadFile(ctx, att.URL, outputPath, cookies); err != nil {
+			if ctx.Err() != nil {
+				return failures
+			}
 			log.Printf("ERROR: Failed resource %s: %v", filename, err)
+			failures++
 		}
 	}
+	return failures
 }
 
+// downloadFile saves urlStr to outputPath. The file only appears at
+// outputPath once it is complete; a failed or interrupted download leaves
+// nothing behind, so the next run retries it.
 func downloadFile(ctx context.Context, urlStr, outputPath, cookies string) error {
-	req, err := http.NewRequestWithContext(ctx, "GET", urlStr, nil)
+	reqCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	req, err := http.NewRequestWithContext(reqCtx, "GET", urlStr, nil)
 	if err != nil {
 		return err
 	}
@@ -327,23 +393,24 @@ func downloadFile(ctx context.Context, urlStr, outputPath, cookies string) error
 		req.Header.Set("Cookie", cookies)
 	}
 
-	client := &http.Client{}
-	resp, err := client.Do(req)
+	resp, err := resourceHTTPClient.Do(req)
 	if err != nil {
 		return err
 	}
 	defer resp.Body.Close()
 
-	if resp.StatusCode != 200 {
+	if resp.StatusCode != http.StatusOK {
 		return fmt.Errorf("HTTP %d", resp.StatusCode)
 	}
 
-	out, err := os.Create(outputPath)
-	if err != nil {
+	body := fsutil.NewIdleTimeoutReader(resp.Body, resourceIdleTimeout, cancel)
+	defer body.Stop()
+
+	if err := fsutil.CopyToFileAtomic(outputPath, body); err != nil {
+		if ctx.Err() == nil && reqCtx.Err() != nil {
+			return fmt.Errorf("download stalled: no data for %s", resourceIdleTimeout)
+		}
 		return err
 	}
-	defer out.Close()
-
-	_, err = io.Copy(out, resp.Body)
-	return err
+	return nil
 }

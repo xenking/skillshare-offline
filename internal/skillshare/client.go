@@ -9,6 +9,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"time"
 )
 
 // Client handles communication with the Skillshare API
@@ -20,7 +21,8 @@ type Client struct {
 // NewClient creates a new Skillshare API client
 func NewClient(cookies string) *Client {
 	return &Client{
-		httpClient: &http.Client{},
+		// API responses are small JSON documents, so a total timeout is safe.
+		httpClient: &http.Client{Timeout: 60 * time.Second},
 		cookies:    cookies,
 	}
 }

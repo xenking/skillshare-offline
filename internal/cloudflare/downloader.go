@@ -11,11 +11,29 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
-	"sync"
+	"time"
 
 	"github.com/grafov/m3u8"
 	"github.com/sardanioss/httpcloak"
+	"golang.org/x/sync/errgroup"
+
+	"github.com/xenking/skillshare-offline/internal/fsutil"
 )
+
+// idleTimeout aborts a segment download when no data arrives for this long.
+const idleTimeout = 60 * time.Second
+
+// ffmpegBinary is the ffmpeg command used to merge audio and video.
+// Tests can point it elsewhere.
+var ffmpegBinary = "ffmpeg"
+
+// CheckFFmpeg reports an error if ffmpeg can't be found in PATH.
+func CheckFFmpeg() error {
+	if _, err := exec.LookPath(ffmpegBinary); err != nil {
+		return fmt.Errorf("ffmpeg not found in PATH (it is needed to merge audio and video): install it from https://ffmpeg.org/download.html")
+	}
+	return nil
+}
 
 // Downloader handles downloading videos from Cloudflare Streams
 type Downloader struct {
@@ -77,20 +95,19 @@ func (d *Downloader) DownloadVideo(ctx context.Context, manifestURL, outputPath 
 	}
 	defer os.RemoveAll(segmentDir)
 
-	// Download audio if available
+	// Download audio if available. A failure here fails the video, so a
+	// file without sound is never saved as if it were complete.
 	var audioPath string
 	for _, alt := range variant.Alternatives {
 		if alt.Type == "AUDIO" && alt.URI != "" {
 			audioManifestURL := buildManifestURL(baseURL, videoUID, alt.URI)
 			audioSegments, err := d.downloadSegments(ctx, audioManifestURL, baseURL, segmentDir, true)
 			if err != nil {
-				fmt.Printf("Warning: failed to download audio: %v\n", err)
-				continue
+				return fmt.Errorf("failed to download audio: %w", err)
 			}
 			audioPath = filepath.Join(segmentDir, "audio.mp4")
 			if err := concatenateSegments(audioSegments, audioPath); err != nil {
-				fmt.Printf("Warning: failed to concatenate audio: %v\n", err)
-				continue
+				return fmt.Errorf("failed to concatenate audio: %w", err)
 			}
 			break
 		}
@@ -108,22 +125,23 @@ func (d *Downloader) DownloadVideo(ctx context.Context, manifestURL, outputPath 
 		return fmt.Errorf("failed to concatenate video: %w", err)
 	}
 
-	// Merge audio and video if we have both
-	if audioPath != "" {
-		if err := mergeAudioVideo(videoPath, audioPath, outputPath); err != nil {
-			return fmt.Errorf("failed to merge audio/video: %w", err)
+	// Write the final file under a temporary name and rename it when done,
+	// so an interrupted run never leaves a partial file at outputPath.
+	return fsutil.WriteAtomic(outputPath, func(tmpPath string) error {
+		if audioPath != "" {
+			if err := mergeAudioVideo(ctx, videoPath, audioPath, tmpPath); err != nil {
+				return fmt.Errorf("failed to merge audio/video: %w", err)
+			}
+			return nil
 		}
-	} else {
-		// Just rename video to output
-		if err := os.Rename(videoPath, outputPath); err != nil {
+		if err := os.Rename(videoPath, tmpPath); err != nil {
 			// If rename fails (cross-device), copy instead
-			if err := copyFile(videoPath, outputPath); err != nil {
+			if err := copyFile(videoPath, tmpPath); err != nil {
 				return fmt.Errorf("failed to move video to output: %w", err)
 			}
 		}
-	}
-
-	return nil
+		return nil
+	})
 }
 
 // GetAvailableResolutions returns all available video resolutions
@@ -184,6 +202,10 @@ func (d *Downloader) downloadSegments(ctx context.Context, manifestURL, baseURL,
 	}
 	defer resp.Close()
 
+	if resp.StatusCode != 200 {
+		return nil, fmt.Errorf("HTTP %d fetching media playlist", resp.StatusCode)
+	}
+
 	body, err := resp.Bytes()
 	if err != nil {
 		return nil, err
@@ -215,7 +237,7 @@ func (d *Downloader) downloadSegments(ctx context.Context, manifestURL, baseURL,
 		}
 	}
 
-	segmentPaths, err := downloadInOrder(len(mediaPlaylist.Segments), d.concurrency, func(idx int) (string, error) {
+	segmentPaths, err := downloadInOrder(ctx, len(mediaPlaylist.Segments), d.concurrency, func(ctx context.Context, idx int) (string, error) {
 		seg := mediaPlaylist.Segments[idx]
 		if seg == nil {
 			return "", nil
@@ -239,42 +261,43 @@ func (d *Downloader) downloadSegments(ctx context.Context, manifestURL, baseURL,
 
 // downloadInOrder runs fetch for indexes 0..n-1 with at most concurrency
 // running at once, and returns the non-empty paths in index order, no matter
-// which fetch finishes first. It returns the first error encountered.
-func downloadInOrder(n, concurrency int, fetch func(idx int) (string, error)) ([]string, error) {
+// which fetch finishes first.
+//
+// The first error cancels the context passed to the other fetches and stops
+// new ones from starting; that error is returned. Cancelling ctx (Ctrl+C)
+// does the same.
+func downloadInOrder(ctx context.Context, n, concurrency int, fetch func(ctx context.Context, idx int) (string, error)) ([]string, error) {
 	if concurrency < 1 {
 		concurrency = 1
 	}
 
 	// Each index gets a fixed slot so the result keeps playlist order.
 	slots := make([]string, n)
-	var wg sync.WaitGroup
-	sem := make(chan struct{}, concurrency)
-	errChan := make(chan error, 1)
+	g, gctx := errgroup.WithContext(ctx)
+	g.SetLimit(concurrency)
 
 	for i := 0; i < n; i++ {
-		wg.Add(1)
-		sem <- struct{}{}
-
-		go func(idx int) {
-			defer wg.Done()
-			defer func() { <-sem }()
-
-			path, err := fetch(idx)
+		if gctx.Err() != nil {
+			break // an earlier fetch failed or the user cancelled
+		}
+		idx := i
+		g.Go(func() error {
+			if err := gctx.Err(); err != nil {
+				return err
+			}
+			path, err := fetch(gctx, idx)
 			if err != nil {
-				select {
-				case errChan <- err:
-				default:
-				}
-				return
+				return err
 			}
 			slots[idx] = path
-		}(i)
+			return nil
+		})
 	}
 
-	wg.Wait()
-	close(errChan)
-
-	if err := <-errChan; err != nil {
+	if err := g.Wait(); err != nil {
+		return nil, err
+	}
+	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 
@@ -287,7 +310,10 @@ func downloadInOrder(n, concurrency int, fetch func(idx int) (string, error)) ([
 	return paths, nil
 }
 
-func (d *Downloader) downloadFile(ctx context.Context, urlStr, path string) error {
+func (d *Downloader) downloadFile(parent context.Context, urlStr, path string) error {
+	ctx, cancel := context.WithCancel(parent)
+	defer cancel()
+
 	resp, err := d.httpClient.Get(ctx, urlStr)
 	if err != nil {
 		return err
@@ -298,14 +324,16 @@ func (d *Downloader) downloadFile(ctx context.Context, urlStr, path string) erro
 		return fmt.Errorf("HTTP %d downloading %s", resp.StatusCode, urlStr)
 	}
 
-	out, err := os.Create(path)
-	if err != nil {
+	body := fsutil.NewIdleTimeoutReader(resp.Body, idleTimeout, cancel)
+	defer body.Stop()
+
+	if err := fsutil.CopyToFileAtomic(path, body); err != nil {
+		if parent.Err() == nil && ctx.Err() != nil {
+			return fmt.Errorf("download stalled: no data for %s from %s", idleTimeout, urlStr)
+		}
 		return err
 	}
-	defer out.Close()
-
-	_, err = io.Copy(out, resp.Body)
-	return err
+	return nil
 }
 
 func extractBaseURLAndUID(manifestURL string) (baseURL, uid string, err error) {
@@ -392,8 +420,9 @@ func concatenateSegments(segments []string, outputPath string) error {
 	return nil
 }
 
-func mergeAudioVideo(videoPath, audioPath, outputPath string) error {
-	cmd := exec.Command("ffmpeg", "-y",
+func mergeAudioVideo(ctx context.Context, videoPath, audioPath, outputPath string) error {
+	cmd := exec.CommandContext(ctx, ffmpegBinary, "-y",
+		"-loglevel", "error",
 		"-i", videoPath,
 		"-i", audioPath,
 		"-c:v", "copy",
@@ -403,6 +432,9 @@ func mergeAudioVideo(videoPath, audioPath, outputPath string) error {
 
 	output, err := cmd.CombinedOutput()
 	if err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
 		return fmt.Errorf("ffmpeg error: %v\n%s", err, string(output))
 	}
 

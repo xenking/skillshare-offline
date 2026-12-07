@@ -13,6 +13,8 @@ config.json
 downloaded/
 test_download/
 *.segments_*/
+*.part
+*.part.*
 .segments/
 tmp/
 
