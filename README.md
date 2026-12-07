@@ -9,7 +9,7 @@ A modern, robust downloader for Skillshare courses that supports the new Cloudfl
 
 - **Cloudflare Streams Support**: Handles the new video delivery system that broke legacy downloaders.
 - **Parallel Downloads**: Fast, concurrent downloads (4 videos at once).
-- **Quality Selection**: Pick a resolution or default to the best available.
+- **Quality Selection**: Cap the quality (e.g. `720p`) or default to the best available; list what a class offers with `--list-qualities`.
 - **Project Resources**: Downloads included class resources (zip, pdf, etc.) and instructions.
 - **Anti-Detection**: Built-in browser fingerprinting to bypass bot detection.
 - **Clean Organization**: Videos named and numbered correctly (e.g., `01. Introduction.mp4`).
@@ -66,8 +66,11 @@ This repository includes a GitHub Actions workflow that automatically builds and
   --cookie-file cookies.txt \
   --output-dir ./downloads
 
-# Short flags, 720p, videos only
-./skillshare-dl dl -c "class-url" -o ./downloads -q 1280x720 --skip-resources
+# Short flags, up to 720p, videos only
+./skillshare-dl dl -c "class-url" -o ./downloads -q 720p --skip-resources
+
+# See which qualities a class offers, without downloading
+./skillshare-dl download --url "class-url" --list-qualities
 ```
 
 Run `./skillshare-dl help` to list commands.
@@ -79,12 +82,15 @@ Run `./skillshare-dl help` to list commands.
 | `--url`            | `-c`  | Full URL of the Skillshare class                            | (Required)      |
 | `--cookie-file`    |       | Path to cookies file (Netscape `cookies.txt` or raw header) | `cookies.txt`   |
 | `--output-dir`     | `-o`  | Directory to save downloads                                 | `./downloaded`  |
-| `--quality`        | `-q`  | Preferred resolution, exact match (e.g. `1920x1080`)        | Highest bitrate |
+| `--quality`        | `-q`  | Highest quality to download: `720p`, `1080` or `1920x1080`  | Best available  |
+| `--list-qualities` |       | List the qualities the class offers, then exit              | `false`         |
 | `--skip-videos`    |       | Skip video downloads (resources only)                       | `false`         |
 | `--skip-resources` |       | Skip class resources/attachments                            | `false`         |
 | `--verbose`        | `-v`  | Enable debug logging                                        | `false`         |
 
-If the requested `--quality` isn't available, the highest-bitrate stream is used.
+`--quality` is a ceiling: you get that quality if the class has it, otherwise the next lower one. If every stream is higher, the smallest one is used.
+
+Lessons are numbered in class order (by the lesson rank Skillshare provides). Titles are turned into file names that work on Windows, macOS and Linux.
 
 ### Output layout
 

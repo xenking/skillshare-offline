@@ -10,8 +10,12 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"sort"
+	"strconv"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/grafov/m3u8"
 	"github.com/sardanioss/httpcloak"
@@ -65,22 +69,25 @@ type Resolution struct {
 }
 
 // DownloadVideo downloads a video from a Cloudflare Stream manifest URL
-func (d *Downloader) DownloadVideo(ctx context.Context, manifestURL, outputPath string, preferredQuality string) error {
+//
+// maxHeight picks the quality (see selectBestVariant); 0 means the best
+// available. It returns the resolution that was downloaded, e.g. "1280x720".
+func (d *Downloader) DownloadVideo(ctx context.Context, manifestURL, outputPath string, maxHeight int) (string, error) {
 	// Extract base URL and video UID
 	baseURL, videoUID, err := extractBaseURLAndUID(manifestURL)
 	if err != nil {
-		return fmt.Errorf("failed to parse manifest URL: %w", err)
+		return "", fmt.Errorf("failed to parse manifest URL: %w", err)
 	}
 
 	// Fetch master playlist
 	masterPlaylist, err := d.fetchMasterPlaylist(ctx, manifestURL)
 	if err != nil {
-		return fmt.Errorf("failed to fetch master playlist: %w", err)
+		return "", fmt.Errorf("failed to fetch master playlist: %w", err)
 	}
 
-	variant := selectBestVariant(masterPlaylist.Variants, preferredQuality)
+	variant := selectBestVariant(masterPlaylist.Variants, maxHeight)
 	if variant == nil {
-		return fmt.Errorf("no suitable video quality found")
+		return "", fmt.Errorf("no suitable video quality found")
 	}
 
 	// Build the manifest URL for the selected quality
@@ -91,7 +98,7 @@ func (d *Downloader) DownloadVideo(ctx context.Context, manifestURL, outputPath 
 	baseName := filepath.Base(outputPath)
 	segmentDir := filepath.Join(outputDir, fmt.Sprintf(".segments_%s", baseName))
 	if err := os.MkdirAll(segmentDir, 0o755); err != nil {
-		return fmt.Errorf("failed to create output directory: %w", err)
+		return "", fmt.Errorf("failed to create output directory: %w", err)
 	}
 	defer os.RemoveAll(segmentDir)
 
@@ -103,11 +110,11 @@ func (d *Downloader) DownloadVideo(ctx context.Context, manifestURL, outputPath 
 			audioManifestURL := buildManifestURL(baseURL, videoUID, alt.URI)
 			audioSegments, err := d.downloadSegments(ctx, audioManifestURL, baseURL, segmentDir, true)
 			if err != nil {
-				return fmt.Errorf("failed to download audio: %w", err)
+				return "", fmt.Errorf("failed to download audio: %w", err)
 			}
 			audioPath = filepath.Join(segmentDir, "audio.mp4")
 			if err := concatenateSegments(audioSegments, audioPath); err != nil {
-				return fmt.Errorf("failed to concatenate audio: %w", err)
+				return "", fmt.Errorf("failed to concatenate audio: %w", err)
 			}
 			break
 		}
@@ -116,18 +123,18 @@ func (d *Downloader) DownloadVideo(ctx context.Context, manifestURL, outputPath 
 	// Download video segments
 	videoSegments, err := d.downloadSegments(ctx, qualityManifestURL, baseURL, segmentDir, false)
 	if err != nil {
-		return fmt.Errorf("failed to download video segments: %w", err)
+		return "", fmt.Errorf("failed to download video segments: %w", err)
 	}
 
 	// Concatenate video segments
 	videoPath := filepath.Join(segmentDir, "video.mp4")
 	if err := concatenateSegments(videoSegments, videoPath); err != nil {
-		return fmt.Errorf("failed to concatenate video: %w", err)
+		return "", fmt.Errorf("failed to concatenate video: %w", err)
 	}
 
 	// Write the final file under a temporary name and rename it when done,
 	// so an interrupted run never leaves a partial file at outputPath.
-	return fsutil.WriteAtomic(outputPath, func(tmpPath string) error {
+	err = fsutil.WriteAtomic(outputPath, func(tmpPath string) error {
 		if audioPath != "" {
 			if err := mergeAudioVideo(ctx, videoPath, audioPath, tmpPath); err != nil {
 				return fmt.Errorf("failed to merge audio/video: %w", err)
@@ -142,29 +149,51 @@ func (d *Downloader) DownloadVideo(ctx context.Context, manifestURL, outputPath 
 		}
 		return nil
 	})
+	if err != nil {
+		return "", err
+	}
+	return variant.Resolution, nil
 }
 
-// GetAvailableResolutions returns all available video resolutions
+// GetAvailableResolutions returns the video qualities offered for a
+// manifest, best first, without duplicates.
 func (d *Downloader) GetAvailableResolutions(ctx context.Context, manifestURL string) ([]Resolution, error) {
 	masterPlaylist, err := d.fetchMasterPlaylist(ctx, manifestURL)
 	if err != nil {
 		return nil, err
 	}
+	return resolutionsFromVariants(masterPlaylist.Variants), nil
+}
 
-	resolutions := make([]Resolution, 0, len(masterPlaylist.Variants))
-	for _, v := range masterPlaylist.Variants {
-		if v == nil {
+// resolutionsFromVariants lists each resolution once (keeping its highest
+// bitrate), sorted from highest to lowest.
+func resolutionsFromVariants(variants []*m3u8.Variant) []Resolution {
+	byRes := map[string]Resolution{}
+	for _, v := range variants {
+		if v == nil || v.Resolution == "" {
 			continue
 		}
-		resolutions = append(resolutions, Resolution{
-			Name:        v.Resolution,
-			Resolution:  v.Resolution,
-			Bandwidth:   v.Bandwidth,
-			ManifestURL: v.URI,
-		})
+		if cur, ok := byRes[v.Resolution]; !ok || v.Bandwidth > cur.Bandwidth {
+			byRes[v.Resolution] = Resolution{
+				Name:        fmt.Sprintf("%dp", variantHeight(v)),
+				Resolution:  v.Resolution,
+				Bandwidth:   v.Bandwidth,
+				ManifestURL: v.URI,
+			}
+		}
 	}
-
-	return resolutions, nil
+	out := make([]Resolution, 0, len(byRes))
+	for _, r := range byRes {
+		out = append(out, r)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		hi, hj := heightOf(out[i].Resolution), heightOf(out[j].Resolution)
+		if hi != hj {
+			return hi > hj
+		}
+		return out[i].Bandwidth > out[j].Bandwidth
+	})
+	return out
 }
 
 func (d *Downloader) fetchMasterPlaylist(ctx context.Context, urlStr string) (*m3u8.MasterPlaylist, error) {
@@ -367,30 +396,99 @@ func resolveSegmentURL(baseURL, segmentURI string) string {
 	return fmt.Sprintf("%s://%s/%s", parsedBase.Scheme, parsedBase.Host, segmentURI)
 }
 
-func selectBestVariant(variants []*m3u8.Variant, preferredQuality string) *m3u8.Variant {
-	if len(variants) == 0 {
-		return nil
+// ParseQuality reads a --quality value and returns the wanted video height
+// in pixels. It accepts "1080p", "1080" or "1920x1080" (case-insensitive).
+// An empty value returns 0, meaning the best available.
+func ParseQuality(q string) (int, error) {
+	orig := q
+	q = strings.ToLower(strings.TrimSpace(q))
+	if q == "" || q == "best" {
+		return 0, nil
 	}
+	if i := strings.IndexByte(q, 'x'); i >= 0 {
+		q = q[i+1:] // "1920x1080" -> "1080"
+	}
+	q = strings.TrimSuffix(q, "p")
+	h, err := strconv.Atoi(q)
+	if err != nil || h <= 0 || h > 10000 {
+		return 0, fmt.Errorf("invalid quality %q: use a height like 720p or 1080, or a resolution like 1920x1080", orig)
+	}
+	return h, nil
+}
 
-	if preferredQuality != "" {
-		for _, v := range variants {
-			if v != nil && v.Resolution == preferredQuality {
-				return v
-			}
+// heightOf returns the height from a "WIDTHxHEIGHT" resolution, or 0.
+func heightOf(resolution string) int {
+	i := strings.IndexByte(resolution, 'x')
+	if i < 0 {
+		return 0
+	}
+	h, err := strconv.Atoi(resolution[i+1:])
+	if err != nil {
+		return 0
+	}
+	return h
+}
+
+func variantHeight(v *m3u8.Variant) int { return heightOf(v.Resolution) }
+
+// selectBestVariant picks the stream to download.
+//
+//   - maxHeight 0: the highest bitrate.
+//   - otherwise: the highest quality that is not taller than maxHeight, so
+//     asking for 1080p on a class that only goes up to 720p gets 720p. If
+//     every stream is taller, the smallest one is used.
+//
+// Among streams of the same height the highest bitrate wins. Streams with no
+// resolution listed are only used when nothing else is available.
+func selectBestVariant(variants []*m3u8.Variant, maxHeight int) *m3u8.Variant {
+	var best, smallest, unknown *m3u8.Variant
+	better := func(a, b *m3u8.Variant) bool { // is a better than b?
+		if b == nil {
+			return true
 		}
+		ha, hb := variantHeight(a), variantHeight(b)
+		if ha != hb {
+			return ha > hb
+		}
+		return a.Bandwidth > b.Bandwidth
 	}
 
-	var best *m3u8.Variant
 	for _, v := range variants {
 		if v == nil {
 			continue
 		}
-		if best == nil || v.Bandwidth > best.Bandwidth {
-			best = v
+		if maxHeight == 0 {
+			if best == nil || v.Bandwidth > best.Bandwidth {
+				best = v
+			}
+			continue
+		}
+		h := variantHeight(v)
+		switch {
+		case h == 0:
+			if unknown == nil || v.Bandwidth > unknown.Bandwidth {
+				unknown = v
+			}
+		case h <= maxHeight:
+			if better(v, best) {
+				best = v
+			}
+		default:
+			if smallest == nil || h < variantHeight(smallest) ||
+				(h == variantHeight(smallest) && v.Bandwidth > smallest.Bandwidth) {
+				smallest = v
+			}
 		}
 	}
 
-	return best
+	switch {
+	case best != nil:
+		return best
+	case smallest != nil:
+		return smallest
+	default:
+		return unknown
+	}
 }
 
 func concatenateSegments(segments []string, outputPath string) error {
@@ -492,25 +590,68 @@ func BuildManifestURLFromUID(domain, uid string) string {
 	return fmt.Sprintf("https://%s/%s/manifest/video.m3u8", domain, uid)
 }
 
-// SafeFilename creates a safe filename from a title
+// maxFilenameBytes caps a cleaned title. Most file systems allow 255 bytes
+// per name; this leaves room for prefixes like "01. " and ".part.mp4".
+const maxFilenameBytes = 200
+
+// windowsReserved are names Windows won't allow for a file, with or without
+// an extension (CON, CON.zip, ...).
+var windowsReserved = map[string]bool{
+	"CON": true, "PRN": true, "AUX": true, "NUL": true,
+	"COM1": true, "COM2": true, "COM3": true, "COM4": true, "COM5": true, "COM6": true, "COM7": true, "COM8": true, "COM9": true,
+	"LPT1": true, "LPT2": true, "LPT3": true, "LPT4": true, "LPT5": true, "LPT6": true, "LPT7": true, "LPT8": true, "LPT9": true,
+}
+
+// SafeFilename turns a title into a file name that works on Windows, macOS
+// and Linux. It replaces characters those systems don't allow, removes
+// control characters, collapses whitespace, never cuts a multi-byte
+// character in half, avoids Windows' reserved names and trailing dots, and
+// never returns an empty name.
 func SafeFilename(title string) string {
-	replacer := strings.NewReplacer(
-		"/", "-",
-		"\\", "-",
-		":", "-",
-		"*", "",
-		"?", "",
-		"\"", "",
-		"<", "",
-		">", "",
-		"|", "",
-		"\n", " ",
-		"\r", " ",
-	)
-	safe := replacer.Replace(title)
-	safe = strings.TrimSpace(safe)
-	if len(safe) > 200 {
-		safe = safe[:200]
+	if !utf8.ValidString(title) {
+		title = strings.ToValidUTF8(title, "")
+	}
+
+	var b strings.Builder
+	for _, r := range title {
+		switch {
+		case r == '/' || r == '\\' || r == ':':
+			b.WriteRune('-')
+		case strings.ContainsRune(`*?"<>|`, r):
+			// drop
+		case unicode.IsSpace(r):
+			b.WriteRune(' ')
+		case unicode.IsControl(r) || r == '\uFEFF':
+			// drop
+		default:
+			b.WriteRune(r)
+		}
+	}
+	safe := strings.Join(strings.Fields(b.String()), " ")
+
+	if len(safe) > maxFilenameBytes {
+		cut := maxFilenameBytes
+		for cut > 0 && !utf8.RuneStart(safe[cut]) {
+			cut-- // step back to the start of the character
+		}
+		safe = safe[:cut]
+	}
+
+	// Windows doesn't allow names ending in a dot or space; a leading dot
+	// would hide the file on macOS and Linux.
+	safe = strings.TrimRight(safe, ". ")
+	safe = strings.TrimLeft(safe, ". ")
+
+	if safe == "" {
+		return "untitled"
+	}
+
+	base := safe
+	if i := strings.IndexByte(base, '.'); i >= 0 {
+		base = base[:i]
+	}
+	if windowsReserved[strings.ToUpper(strings.TrimSpace(base))] {
+		safe = "_" + safe
 	}
 	return safe
 }

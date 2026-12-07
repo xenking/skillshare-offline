@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/xenking/skillshare-offline/internal/cloudflare"
 	"github.com/xenking/skillshare-offline/internal/fsutil"
 	"github.com/xenking/skillshare-offline/internal/redact"
 )
@@ -203,5 +204,38 @@ func TestDownloadFileErrorRedacted(t *testing.T) {
 	}
 	if msg := redact.Error(err).Error(); strings.Contains(msg, "topsecret") {
 		t.Errorf("signature still visible: %q", msg)
+	}
+}
+
+func TestResourceFilename(t *testing.T) {
+	tests := []struct{ title, url, want string }{
+		{"Brushes.zip", "https://x.test/a.abr", "Brushes.zip"},
+		{"Brushes", "https://x.test/files/brushes.ZIP?sig=a.b/c", "Brushes.zip"},
+		{"Workbook", "https://x.test/download?file=book.pdf", "Workbook"},
+		{"Notes", "https://x.test/notes.p%2Fdf", "Notes"},
+		{"Weird", "https://x.test/f.this-is-not-an-extension", "Weird"},
+		{"CON", "https://x.test/c.pdf", "_CON.pdf"},
+		{"", "https://x.test/file.pdf", "untitled.pdf"},
+		{"Bad url", "://", "Bad url"},
+	}
+	for _, tt := range tests {
+		if got := resourceFilename(tt.title, tt.url); got != tt.want {
+			t.Errorf("resourceFilename(%q, %q) = %q, want %q", tt.title, tt.url, got, tt.want)
+		}
+	}
+}
+
+func TestFormatQualities(t *testing.T) {
+	out := formatQualities("Intro", []cloudflare.Resolution{
+		{Name: "1080p", Resolution: "1920x1080", Bandwidth: 5_000_000},
+		{Name: "720p", Resolution: "1280x720", Bandwidth: 2_500_000},
+	})
+	for _, want := range []string{`"Intro"`, "1080p", "1920x1080", "5.0 Mbps", "720p", "--quality"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("output missing %q:\n%s", want, out)
+		}
+	}
+	if !strings.Contains(formatQualities("X", nil), "none listed") {
+		t.Error("empty list not reported")
 	}
 }

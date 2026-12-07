@@ -3,9 +3,11 @@ package skillshare
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"regexp"
 	"strconv"
 	"strings"
@@ -221,8 +223,33 @@ func (c *Client) GetVideoStreamURL(ctx context.Context, streamHref string) (stri
 		return "", err
 	}
 
-	// The stream endpoint returns a JSON with the video URL
-	// Try multiple possible response formats
+	streamURL, err := extractStreamURL(body)
+	if err != nil {
+		// Don't print the response itself: it can contain account details or
+		// signed links.
+		return "", fmt.Errorf("%w (%d bytes, content type %q)", err, len(body), resp.Header.Get("Content-Type"))
+	}
+	return streamURL, nil
+}
+
+var (
+	// cloudflareManifestRe matches a Cloudflare Stream HLS manifest URL and
+	// captures the video UID.
+	cloudflareManifestRe = regexp.MustCompile(`https://(?:customer-[a-z0-9]+\.cloudflarestream\.com|videodelivery\.net)/([a-f0-9]{32})/manifest/video\.m3u8[^"'\s<>\\]*`)
+	// hlsManifestRe matches any https HLS manifest URL.
+	hlsManifestRe = regexp.MustCompile(`https://[^"'\s<>\\]+\.m3u8[^"'\s<>\\]*`)
+)
+
+// errNoStreamURL is returned when a stream response has no usable video link.
+var errNoStreamURL = errors.New("could not find video URL in stream response")
+
+// extractStreamURL finds the HLS manifest URL in a stream endpoint response.
+//
+// It looks, in order, at known JSON fields, then for Cloudflare Stream
+// manifest links, then for any HLS manifest link. It never guesses: if the
+// response mentions more than one different video, it returns an error
+// rather than risk downloading the wrong lesson.
+func extractStreamURL(body []byte) (string, error) {
 	var streamResp struct {
 		URL      string `json:"url"`
 		VideoURL string `json:"video_url"`
@@ -231,41 +258,53 @@ func (c *Client) GetVideoStreamURL(ctx context.Context, streamHref string) (stri
 		Source   string `json:"source"`
 	}
 	if err := json.Unmarshal(body, &streamResp); err == nil {
-		// Check all possible URL fields
-		for _, url := range []string{streamResp.URL, streamResp.VideoURL, streamResp.HLS, streamResp.Stream, streamResp.Source} {
-			if url != "" {
-				return url, nil
+		for _, u := range []string{streamResp.URL, streamResp.VideoURL, streamResp.HLS, streamResp.Stream, streamResp.Source} {
+			if isManifestURL(u) {
+				return u, nil
 			}
 		}
 	}
 
-	// Try to find a cloudflare stream URL in the response
-	bodyStr := string(body)
+	// Links inside JSON strings are often escaped (https:\/\/...).
+	text := strings.NewReplacer(`\/`, `/`, `\u0026`, `&`).Replace(string(body))
 
-	// Look for cloudflarestream.com or videodelivery.net URLs
-	cfRe := regexp.MustCompile(`https?://(?:customer-[^"'\s]+\.cloudflarestream\.com|videodelivery\.net)/([a-f0-9]{32})/manifest/video\.m3u8[^"'\s]*`)
-	matches := cfRe.FindStringSubmatch(bodyStr)
-	if len(matches) >= 1 {
-		return matches[0], nil
+	// Cloudflare Stream manifests: all links must be for the same video.
+	if matches := cloudflareManifestRe.FindAllStringSubmatch(text, -1); len(matches) > 0 {
+		uid := matches[0][1]
+		for _, m := range matches[1:] {
+			if m[1] != uid {
+				return "", fmt.Errorf("stream response mentions more than one video (%s, %s); not guessing which to download", uid, m[1])
+			}
+		}
+		return matches[0][0], nil
 	}
 
-	// Look for any HLS manifest URL
-	hlsRe := regexp.MustCompile(`https?://[^"'\s]+\.m3u8[^"'\s]*`)
-	hlsMatches := hlsRe.FindString(bodyStr)
-	if hlsMatches != "" {
-		return hlsMatches, nil
+	// Any other HLS manifest, only if there is exactly one.
+	if found := uniqueStrings(hlsManifestRe.FindAllString(text, -1)); len(found) == 1 {
+		return found[0], nil
+	} else if len(found) > 1 {
+		return "", fmt.Errorf("stream response has %d different video links; not guessing which to download", len(found))
 	}
 
-	// Also try to find just the video UID and construct URL
-	uidRe := regexp.MustCompile(`[a-f0-9]{32}`)
-	uidMatches := uidRe.FindString(bodyStr)
-	if uidMatches != "" {
-		return fmt.Sprintf("https://videodelivery.net/%s/manifest/video.m3u8", uidMatches), nil
-	}
+	return "", errNoStreamURL
+}
 
-	// Don't print the response itself: it can contain account details or
-	// signed links.
-	return "", fmt.Errorf("could not find video URL in stream response (%d bytes, content type %q)", len(body), resp.Header.Get("Content-Type"))
+// isManifestURL reports whether s is an https link to an HLS manifest.
+func isManifestURL(s string) bool {
+	u, err := url.Parse(s)
+	return err == nil && u.Scheme == "https" && u.Host != "" && strings.HasSuffix(u.Path, ".m3u8")
+}
+
+func uniqueStrings(in []string) []string {
+	seen := map[string]bool{}
+	var out []string
+	for _, s := range in {
+		if !seen[s] {
+			seen[s] = true
+			out = append(out, s)
+		}
+	}
+	return out
 }
 
 // ParseCookiesFromFile reads cookies from a cookies file and returns a Cookie

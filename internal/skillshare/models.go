@@ -2,6 +2,7 @@ package skillshare
 
 import (
 	"regexp"
+	"sort"
 )
 
 // ClassData represents the response from the Skillshare class API
@@ -79,9 +80,10 @@ type Lesson struct {
 	VideoHashedID string
 }
 
-// ToLessons converts class data sessions to simplified Lesson structs
+// ToLessons converts class data sessions to simplified Lesson structs, in
+// the order the lessons appear in the class (see orderSessions).
 func (c *ClassData) ToLessons() []Lesson {
-	sessions := c.GetSessions()
+	sessions := orderSessions(c.GetSessions())
 	lessons := make([]Lesson, 0, len(sessions))
 
 	for _, s := range sessions {
@@ -97,6 +99,34 @@ func (c *ClassData) ToLessons() []Lesson {
 	}
 
 	return lessons
+}
+
+// orderSessions returns the sessions in class order. It sorts by Rank when
+// every session has a different rank, otherwise by Index when every session
+// has a different index. If neither field can be trusted (missing or
+// repeated values), it keeps the order the API returned.
+func orderSessions(in []Session) []Session {
+	sessions := append([]Session(nil), in...)
+	switch {
+	case allDistinct(sessions, func(s Session) int { return s.Rank }):
+		sort.SliceStable(sessions, func(i, j int) bool { return sessions[i].Rank < sessions[j].Rank })
+	case allDistinct(sessions, func(s Session) int { return s.Index }):
+		sort.SliceStable(sessions, func(i, j int) bool { return sessions[i].Index < sessions[j].Index })
+	}
+	return sessions
+}
+
+// allDistinct reports whether key gives a different value for every session.
+func allDistinct(sessions []Session, key func(Session) int) bool {
+	seen := make(map[int]bool, len(sessions))
+	for _, s := range sessions {
+		k := key(s)
+		if seen[k] {
+			return false
+		}
+		seen[k] = true
+	}
+	return true
 }
 
 // ClassResources represents downloadable resources for a class

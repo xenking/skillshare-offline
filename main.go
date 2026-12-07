@@ -7,7 +7,9 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
+	"path"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -51,6 +53,7 @@ type Config struct {
 	Verbose       bool
 	SkipVideos    bool
 	SkipResources bool
+	ListQualities bool
 }
 
 var verbose bool
@@ -62,8 +65,9 @@ func (c *Config) Flags() *flag.FlagSet {
 	fs.StringVar(&c.CookieFile, "cookie-file", "cookies.txt", "Path to cookies.txt file")
 	fs.StringVar(&c.OutputDir, "output-dir", "./downloaded", "Output directory")
 	fs.StringVar(&c.OutputDir, "o", "./downloaded", "Output directory (shorthand)")
-	fs.StringVar(&c.Quality, "quality", "", "Preferred quality (e.g., 1920x1080)")
-	fs.StringVar(&c.Quality, "q", "", "Preferred quality (shorthand)")
+	fs.StringVar(&c.Quality, "quality", "", "Highest quality to download, e.g. 720p, 1080 or 1920x1080 (default: best available)")
+	fs.StringVar(&c.Quality, "q", "", "Highest quality to download (shorthand)")
+	fs.BoolVar(&c.ListQualities, "list-qualities", false, "List the video qualities this class offers, then exit")
 	fs.BoolVar(&c.Verbose, "verbose", false, "enable verbose output")
 	fs.BoolVar(&c.Verbose, "v", false, "enable verbose output (shorthand)")
 	fs.BoolVar(&c.SkipVideos, "skip-videos", false, "Skip video downloads")
@@ -122,8 +126,13 @@ func runDownload(ctx context.Context, cfg Config) error {
 	}
 	printInfo(fmt.Sprintf("Class ID: %d", classID))
 
+	maxHeight, err := cloudflare.ParseQuality(cfg.Quality)
+	if err != nil {
+		return err
+	}
+
 	// Fail before downloading anything if ffmpeg is missing.
-	if !cfg.SkipVideos {
+	if !cfg.SkipVideos && !cfg.ListQualities {
 		if err := cloudflare.CheckFFmpeg(); err != nil {
 			return err
 		}
@@ -155,6 +164,10 @@ func runDownload(ctx context.Context, cfg Config) error {
 
 	printInfo(fmt.Sprintf("Course: %s by %s", classData.Title, classData.Embedded.Teacher.FullName))
 	printInfo(fmt.Sprintf("Videos: %d | Duration: %s", classData.NumVideos, classData.TotalVideosDuration))
+
+	if cfg.ListQualities {
+		return listQualities(ctx, client, classData.ToLessons())
+	}
 
 	// Output directory
 	safeName := cloudflare.SafeFilename(classData.Title)
@@ -256,7 +269,8 @@ func runDownload(ctx context.Context, cfg Config) error {
 			}
 
 			printInfo(fmt.Sprintf("Downloading [%d/%d]: %s", i+1, totalLessons, lesson.Title))
-			if err := downloader.DownloadVideo(ctx, videoURL, outputFile, cfg.Quality); err != nil {
+			resolution, err := downloader.DownloadVideo(ctx, videoURL, outputFile, maxHeight)
+			if err != nil {
 				if ctx.Err() == nil {
 					log.Printf("ERROR: [%d] Download failed: %v", i+1, redact.Error(err))
 				}
@@ -264,6 +278,9 @@ func runDownload(ctx context.Context, cfg Config) error {
 				return
 			}
 
+			if verbose {
+				log.Printf("[%d/%d] Saved at %s: %s", i+1, totalLessons, resolution, lesson.Title)
+			}
 			atomic.AddInt32(&successCount, 1)
 		}(i, lesson)
 	}
@@ -357,12 +374,7 @@ func downloadResources(ctx context.Context, client *skillshare.Client, webURL, r
 		if att.URL == "" {
 			continue
 		}
-		filename := cloudflare.SafeFilename(att.Title)
-		if filepath.Ext(filename) == "" {
-			ext := filepath.Ext(att.URL)
-			ext = strings.Split(ext, "?")[0]
-			filename += ext
-		}
+		filename := resourceFilename(att.Title, att.URL)
 
 		outputPath := filepath.Join(resourceDir, filename)
 		if _, err := os.Stat(outputPath); err == nil {
@@ -418,4 +430,65 @@ func downloadFile(ctx context.Context, urlStr, outputPath, cookies string) error
 		return err
 	}
 	return nil
+}
+
+// resourceFilename builds a safe file name for an attachment. If the title
+// has no extension, the extension is taken from the URL's path (never from
+// its query string) and kept only if it is short and plain.
+func resourceFilename(title, rawURL string) string {
+	name := cloudflare.SafeFilename(title)
+	if filepath.Ext(name) != "" {
+		return name
+	}
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return name
+	}
+	ext := strings.ToLower(path.Ext(u.Path))
+	if len(ext) < 2 || len(ext) > 10 {
+		return name
+	}
+	for _, r := range ext[1:] {
+		if !(r >= 'a' && r <= 'z' || r >= '0' && r <= '9') {
+			return name
+		}
+	}
+	return name + ext
+}
+
+// listQualities prints the video qualities offered for the class, using
+// the first lesson that has a video.
+func listQualities(ctx context.Context, client *skillshare.Client, lessons []skillshare.Lesson) error {
+	downloader := cloudflare.NewDownloader()
+	defer downloader.Close()
+
+	for _, lesson := range lessons {
+		if lesson.StreamURL == "" {
+			continue
+		}
+		videoURL, err := client.GetVideoStreamURL(ctx, lesson.StreamURL)
+		if err != nil {
+			return fmt.Errorf("failed to get video URL: %w", err)
+		}
+		resolutions, err := downloader.GetAvailableResolutions(ctx, videoURL)
+		if err != nil {
+			return fmt.Errorf("failed to read qualities: %w", err)
+		}
+		fmt.Print(formatQualities(lesson.Title, resolutions))
+		return nil
+	}
+	return fmt.Errorf("no lesson with a video found")
+}
+
+func formatQualities(lessonTitle string, resolutions []cloudflare.Resolution) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "Qualities available (from lesson %q):\n", lessonTitle)
+	if len(resolutions) == 0 {
+		b.WriteString("  none listed\n")
+	}
+	for _, r := range resolutions {
+		fmt.Fprintf(&b, "  %-6s %-10s %6.1f Mbps\n", r.Name, r.Resolution, float64(r.Bandwidth)/1e6)
+	}
+	b.WriteString("Pass one with --quality, e.g. --quality 720p. Other lessons usually offer the same.\n")
+	return b.String()
 }
